@@ -194,9 +194,9 @@ impl DockerRuntimeDriver {
             "Runtime image reference and digest must be separate"
         );
         self.store.claim_lease(&command.lease).await?;
-        let workspace = safe_component(&command.lease.workspace_id.0)?;
-        let runtime = safe_component(&command.lease.runtime_id.0)?;
-        let now = now();
+        let workspace = safe_component(&command.lease.workspace_id.0)?.to_owned();
+        let runtime = safe_component(&command.lease.runtime_id.0)?.to_owned();
+        let created_at = now();
         let mut recreate = false;
         let mut stored = match self.store.runtime(&command.lease.runtime_id).await? {
             Some(mut stored) => {
@@ -217,7 +217,7 @@ impl DockerRuntimeDriver {
                     recreate = true;
                 }
                 stored.runtime.lease = command.lease.clone();
-                stored.runtime.updated_at = now;
+                stored.runtime.updated_at = created_at;
                 self.store.save_runtime(&stored).await?;
                 stored
             }
@@ -230,8 +230,8 @@ impl DockerRuntimeDriver {
                         spec: command.spec,
                         status: RuntimeStatus::Creating,
                         lease: command.lease,
-                        created_at: now,
-                        updated_at: now,
+                        created_at,
+                        updated_at: created_at,
                     },
                     container_name: format!("domainry-runtime-{runtime}"),
                     volume_name: format!("domainry-workspace-{workspace}"),

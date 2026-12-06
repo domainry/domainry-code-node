@@ -130,7 +130,7 @@ async fn tunnel<S>(
     driver: Arc<dyn RuntimeDriver>,
 ) -> Result<()>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = socket.split();
     let (outgoing, mut outbound) = mpsc::unbounded_channel::<RelayTunnelMessage>();

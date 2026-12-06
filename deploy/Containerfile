@@ -4,8 +4,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential cmake libssl-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build/domainry-code-node
-COPY domainry-code-protocol /build/domainry-code-protocol
-COPY domainry-code-node /build/domainry-code-node
+COPY . .
 RUN cargo build --locked --release
 
 FROM debian:bookworm-slim
