@@ -1,0 +1,380 @@
+use crate::capabilities;
+use crate::docker::{RuntimeDriver, WorkspaceVolumeConfig};
+use crate::identity::{NodeEnrollmentIdentity, NodeSigningIdentity};
+use crate::state::NodeStore;
+use domainry_code_protocol::{
+    NodeAuthentication, NodeCommand, NodeEnrollmentAuthentication, NodeHeartbeatRequest,
+    NodeHeartbeatResponse, NodePlacement, NodeStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR,
+    PROTOCOL_PATCH, ProtocolVersion, RegisterNodeRequest, RegisterNodeResponse,
+    RuntimeLifecycleCommand, RuntimeObservation, RuntimeStatus, StopRuntimeCommand, UnixMillis,
+    node_heartbeat_signing_payload, register_node_enrollment_payload,
+    register_node_signing_payload,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub async fn run(
+    control_url: String,
+    store: Arc<NodeStore>,
+    driver: Arc<dyn RuntimeDriver>,
+    data_dir: PathBuf,
+    placement: NodePlacement,
+    identity: Arc<NodeSigningIdentity>,
+    enrollment: Arc<NodeEnrollmentIdentity>,
+    workspace_volume: Option<WorkspaceVolumeConfig>,
+    relay_state: Arc<crate::relay::RelayState>,
+) {
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(30))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::error!(%error, "Failed to initialize Control HTTP client");
+            return;
+        }
+    };
+    let base = control_url.trim_end_matches('/').to_string();
+    let node_id = match store.node_id().await {
+        Ok(node_id) => node_id,
+        Err(error) => {
+            tracing::error!(%error, "Failed to load Node identity for Relay");
+            return;
+        }
+    };
+    let (relay_access, relay_updates) = tokio::sync::watch::channel(None);
+    tokio::spawn(crate::relay::supervise(
+        relay_updates,
+        node_id,
+        relay_state.clone(),
+        driver.clone(),
+    ));
+    loop {
+        match register(
+            &client,
+            &base,
+            &store,
+            &data_dir,
+            placement.clone(),
+            &identity,
+            &enrollment,
+            workspace_volume.as_ref(),
+            relay_state.connected(),
+        )
+        .await
+        {
+            Ok(response) => {
+                let _ = relay_access.send(response.relay.clone());
+                heartbeat_loop(
+                    &client,
+                    &base,
+                    &store,
+                    &driver,
+                    &data_dir,
+                    response.heartbeat_interval_seconds,
+                    &identity,
+                    workspace_volume.as_ref(),
+                    &relay_state,
+                    &relay_access,
+                )
+                .await;
+            }
+            Err(error) => tracing::warn!(%error, "Node registration failed"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn register(
+    client: &reqwest::Client,
+    base: &str,
+    store: &NodeStore,
+    data_dir: &std::path::Path,
+    placement: NodePlacement,
+    identity: &NodeSigningIdentity,
+    enrollment: &NodeEnrollmentIdentity,
+    workspace_volume: Option<&WorkspaceVolumeConfig>,
+    relay_connected: bool,
+) -> anyhow::Result<RegisterNodeResponse> {
+    let node_id = store.node_id().await?;
+    let mut request = RegisterNodeRequest {
+        node_id: node_id.clone(),
+        display_name: std::env::var("HOSTNAME").unwrap_or_else(|_| node_id.0.clone()),
+        public_key: identity.public_key(),
+        placement,
+        capabilities: capabilities::collect(data_dir, workspace_volume, relay_connected),
+        protocol_version: ProtocolVersion {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            patch: PROTOCOL_PATCH,
+        },
+        authentication: None,
+        enrollment: None,
+    };
+    let issued_at = now();
+    request.enrollment = Some(NodeEnrollmentAuthentication {
+        issued_at,
+        mac: enrollment.authenticate(&register_node_enrollment_payload(&request, issued_at)?),
+    });
+    request.authentication = Some(NodeAuthentication {
+        issued_at,
+        signature: identity.sign(&register_node_signing_payload(&request, issued_at)?),
+    });
+    post(client, &format!("{base}/v1/nodes/register"), &request).await
+}
+
+async fn heartbeat_loop(
+    client: &reqwest::Client,
+    base: &str,
+    store: &NodeStore,
+    driver: &Arc<dyn RuntimeDriver>,
+    data_dir: &std::path::Path,
+    interval_seconds: u32,
+    identity: &NodeSigningIdentity,
+    workspace_volume: Option<&WorkspaceVolumeConfig>,
+    relay_state: &Arc<crate::relay::RelayState>,
+    relay_access: &tokio::sync::watch::Sender<Option<domainry_code_protocol::RelayAccess>>,
+) {
+    let mut sequence = 1_u64;
+    loop {
+        let runtimes = match store.list_runtimes().await {
+            Ok(runtimes) => runtimes,
+            Err(error) => {
+                tracing::warn!(%error, "Failed to read local Runtime state");
+                tokio::time::sleep(Duration::from_secs(interval_seconds.into())).await;
+                continue;
+            }
+        };
+        let status = if runtimes
+            .iter()
+            .any(|runtime| runtime.runtime.status == domainry_code_protocol::RuntimeStatus::Ready)
+        {
+            NodeStatus::Busy
+        } else {
+            NodeStatus::Online
+        };
+        let sent_at = now();
+        let mut observed_runtimes = Vec::with_capacity(runtimes.len());
+        for stored in &runtimes {
+            let ready = stored.runtime.status == RuntimeStatus::Ready && stored.endpoint.is_some();
+            let access = if ready {
+                crate::access::issue(&stored.secret_key, sent_at).ok()
+            } else {
+                None
+            };
+            if let Some(access) = &access {
+                relay_state
+                    .record_access(stored.runtime.runtime_id.clone(), access.clone())
+                    .await;
+            }
+            let control_endpoint = if ready {
+                match driver.control_endpoint(&stored.runtime.runtime_id).await {
+                    Ok(endpoint) => Some(endpoint),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            runtime_id = %stored.runtime.runtime_id.0,
+                            "Failed to resolve Runtime Control endpoint"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let control_access = if ready {
+                crate::access::issue_control(&stored.secret_key, sent_at).ok()
+            } else {
+                None
+            };
+            let active_runs = if ready {
+                match driver.active_runs(&stored.runtime.runtime_id).await {
+                    Ok(active_runs) => Some(active_runs),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            runtime_id = %stored.runtime.runtime_id.0,
+                            "Failed to inspect Runtime activity"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            observed_runtimes.push(RuntimeObservation {
+                runtime: stored.runtime.clone(),
+                endpoint: stored.endpoint.clone(),
+                control_endpoint,
+                access,
+                control_access,
+                active_runs,
+                safe_checkpoint: stored.last_checkpoint.clone(),
+            });
+        }
+        let observed_snapshots = match store.list_snapshots().await {
+            Ok(snapshots) => snapshots
+                .into_iter()
+                .map(|stored| stored.snapshot)
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "Failed to read local Snapshot state");
+                tokio::time::sleep(Duration::from_secs(interval_seconds.into())).await;
+                continue;
+            }
+        };
+        let mut request = NodeHeartbeatRequest {
+            node_id: match store.node_id().await {
+                Ok(node_id) => node_id,
+                Err(error) => {
+                    tracing::warn!(%error, "Failed to load Node identity");
+                    break;
+                }
+            },
+            sequence,
+            status,
+            capabilities: capabilities::collect(
+                data_dir,
+                workspace_volume,
+                relay_state.connected(),
+            ),
+            active_leases: runtimes
+                .iter()
+                .map(|runtime| runtime.runtime.lease.clone())
+                .collect(),
+            observed_runtimes,
+            observed_snapshots,
+            sent_at,
+            authentication: None,
+        };
+        request.authentication = match node_heartbeat_signing_payload(&request, sent_at) {
+            Ok(payload) => Some(NodeAuthentication {
+                issued_at: sent_at,
+                signature: identity.sign(&payload),
+            }),
+            Err(error) => {
+                tracing::error!(%error, "Failed to sign Node heartbeat");
+                return;
+            }
+        };
+        match post::<_, NodeHeartbeatResponse>(
+            client,
+            &format!("{base}/v1/nodes/heartbeat"),
+            &request,
+        )
+        .await
+        {
+            Ok(response) => {
+                let _ = relay_access.send(response.relay.clone());
+                let mut completed = true;
+                for command in response.commands {
+                    completed &= execute_command(store, driver, command).await;
+                }
+                if completed {
+                    if let Err(error) = store.cleanup_deleted_runtimes().await {
+                        tracing::error!(%error, "Failed to clean deleted Runtime records");
+                        completed = false;
+                    }
+                }
+                if completed {
+                    sequence = sequence.saturating_add(1);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, sequence, "Node heartbeat failed");
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(interval_seconds.into())).await;
+    }
+}
+
+async fn execute_command(
+    store: &NodeStore,
+    driver: &Arc<dyn RuntimeDriver>,
+    command: NodeCommand,
+) -> bool {
+    let command_id = command_id(&command).clone();
+    if store.command_processed(&command_id).await.unwrap_or(false) {
+        return true;
+    }
+    let result = match command {
+        NodeCommand::Runtime(command) => driver.execute(command).await.map(|_| ()),
+        NodeCommand::RevokeLease(command) => driver
+            .execute(RuntimeLifecycleCommand::Stop(StopRuntimeCommand {
+                command_id: command.command_id,
+                lease: command.lease,
+                reason: command.reason,
+                sleep: false,
+            }))
+            .await
+            .map(|_| ()),
+        NodeCommand::Snapshot(command) => driver.execute_snapshot(command).await.map(|_| ()),
+        NodeCommand::Migration(_) => {
+            tracing::warn!("Migration command is not implemented by this Node");
+            return false;
+        }
+    };
+    match result {
+        Ok(()) => match store.mark_command_processed(&command_id).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(%error, "Failed to persist command completion");
+                false
+            }
+        },
+        Err(error) => {
+            tracing::error!(%error, "Node command failed");
+            false
+        }
+    }
+}
+
+fn command_id(command: &NodeCommand) -> &domainry_code_protocol::CommandId {
+    match command {
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Create(command)) => &command.command_id,
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Start(command)) => &command.command_id,
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Stop(command)) => &command.command_id,
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Delete(command)) => &command.command_id,
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Inspect(command)) => &command.command_id,
+        NodeCommand::Snapshot(command) => match command {
+            domainry_code_protocol::SnapshotCommand::Create(command) => &command.command_id,
+            domainry_code_protocol::SnapshotCommand::Delete(command) => &command.command_id,
+            domainry_code_protocol::SnapshotCommand::Inspect(command) => &command.command_id,
+        },
+        NodeCommand::Migration(command) => match command {
+            domainry_code_protocol::MigrationCommand::Prepare(command) => &command.command_id,
+            domainry_code_protocol::MigrationCommand::Restore(command) => &command.command_id,
+            domainry_code_protocol::MigrationCommand::Commit(command) => &command.command_id,
+            domainry_code_protocol::MigrationCommand::Abort(command) => &command.command_id,
+        },
+        NodeCommand::RevokeLease(command) => &command.command_id,
+    }
+}
+
+async fn post<T, R>(client: &reqwest::Client, url: &str, body: &T) -> anyhow::Result<R>
+where
+    T: serde::Serialize + ?Sized,
+    R: serde::de::DeserializeOwned,
+{
+    let response = client.post(url).json(body).send().await?;
+    if !response.status().is_success() {
+        anyhow::bail!(
+            "Control Plane returned {}: {}",
+            response.status(),
+            response.text().await.unwrap_or_default()
+        );
+    }
+    Ok(response.json().await?)
+}
+
+fn now() -> UnixMillis {
+    UnixMillis(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64,
+    )
+}

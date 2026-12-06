@@ -1,0 +1,18 @@
+# syntax=docker/dockerfile:1.7
+FROM rust:1.85-bookworm AS builder
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends build-essential cmake libssl-dev pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build/domainry-code-node
+COPY domainry-code-protocol /build/domainry-code-protocol
+COPY domainry-code-node /build/domainry-code-node
+RUN cargo build --locked --release
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl docker.io libsqlite3-0 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /build/domainry-code-node/target/release/domainry-code-node /usr/local/bin/domainry-code-node
+EXPOSE 31888
+ENTRYPOINT ["/usr/local/bin/domainry-code-node"]
+
