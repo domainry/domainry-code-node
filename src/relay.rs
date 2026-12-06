@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 
 const RELAY_KEY_CONTEXT: &[u8] = b"domainry-relay-v1\0";
 const CLIENT_HTTP_DIRECTION: &str = "client-http";
@@ -109,11 +111,15 @@ async fn connect(
     state: Arc<RelayState>,
     driver: Arc<dyn RuntimeDriver>,
 ) -> Result<()> {
-    let endpoint = websocket_endpoint(
-        &access.endpoint,
-        &format!("/v1/nodes/{}/tunnel?ticket={}", node_id.0, access.ticket),
-    )?;
-    let (socket, _) = tokio_tungstenite::connect_async(endpoint).await?;
+    let endpoint =
+        websocket_endpoint(&access.endpoint, &format!("/v1/nodes/{}/tunnel", node_id.0))?;
+    let mut request = endpoint.into_client_request()?;
+    let authorization = HeaderValue::from_str(&format!("Bearer {}", access.ticket))
+        .context("Relay ticket is not a valid HTTP header value")?;
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, authorization);
+    let (socket, _) = tokio_tungstenite::connect_async(request).await?;
     state.connected.store(true, Ordering::Relaxed);
     tunnel(socket, state, driver).await
 }
