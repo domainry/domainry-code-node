@@ -14,7 +14,7 @@ async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.22"
 clap = { version = "4.6.10", features = ["derive"] }
-domainry-code-protocol = { version = "2.7.0", git = "https://github.com/domainry/domainry-code-protocol.git", tag = "v2.7.0" }
+domainry-code-protocol = { version = "2.8.0", git = "https://github.com/domainry/domainry-code-protocol.git", tag = "v2.8.0" }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"
 hmac = "0.12"

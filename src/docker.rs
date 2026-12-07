@@ -116,6 +116,7 @@ pub struct DockerRuntimeDriver {
 }
 
 impl DockerRuntimeDriver {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: Arc<NodeStore>,
         node_id: NodeId,
@@ -928,6 +929,7 @@ async fn digest_file(path: &Path) -> Result<(String, u64)> {
     Ok((format!("sha256:{:x}", digest.finalize()), size))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn provision_runtime_bootstrap(
     stored: &StoredRuntime,
     coding_agent: &RuntimeCodingAgentBootstrap,

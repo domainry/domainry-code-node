@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     control_url: String,
     store: Arc<NodeStore>,
@@ -87,6 +88,7 @@ pub async fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn register(
     client: &reqwest::Client,
     base: &str,
@@ -125,6 +127,7 @@ async fn register(
     post(client, &format!("{base}/v1/nodes/register"), &request).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn heartbeat_loop(
     client: &reqwest::Client,
     base: &str,

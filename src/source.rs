@@ -58,7 +58,20 @@ impl RuntimeSources {
         RuntimeUsageBootstrap,
         Option<RuntimeRepositoryBootstrap>,
     )> {
-        let secrets = self.resolve_model_secret(launch, runtime_id).await?;
+        let secrets = match launch.model.credential_secret_id.as_deref() {
+            Some(secret_id) => {
+                self.resolve_model_secret(launch, runtime_id, secret_id)
+                    .await?
+            }
+            None => {
+                ensure!(
+                    launch.coding_agent.provider == "codex-acp",
+                    "Coding Agent {} requires a model credential",
+                    launch.coding_agent.provider
+                );
+                BTreeMap::new()
+            }
+        };
         let grant = self.issue_usage_grant(launch, runtime_id).await?;
         let repository = self
             .resolve_repository(launch, runtime_id, repository_requires_credential)
@@ -88,11 +101,12 @@ impl RuntimeSources {
         &self,
         launch: &RuntimeLaunchPolicy,
         runtime_id: &str,
+        secret_id: &str,
     ) -> Result<BTreeMap<String, Value>> {
         let redeemed = self
             .redeem_secret(
                 &launch.usage.tenant_id,
-                &launch.model.credential_secret_id,
+                secret_id,
                 format!("runtime_bootstrap:{runtime_id}"),
                 runtime_id,
             )

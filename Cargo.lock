@@ -546,8 +546,8 @@ dependencies = [
 
 [[package]]
 name = "domainry-code-protocol"
-version = "2.7.0"
-source = "git+https://github.com/domainry/domainry-code-protocol.git?tag=v2.7.0#40491bbf1ba5f6553659c19ca225ea5a1ee2efb5"
+version = "2.8.0"
+source = "git+https://github.com/domainry/domainry-code-protocol.git?tag=v2.8.0#886eecb1b077c591f63f4b0dc228c70f98505063"
 dependencies = [
  "serde",
  "serde_json",

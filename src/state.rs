@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use domainry_code_protocol::{
     CommandId, NodeId, Runtime, RuntimeId, RuntimeLease, SafeCheckpoint, Snapshot, SnapshotId,
-    WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -307,22 +306,6 @@ impl NodeStore {
             }
         }
         Ok(snapshots)
-    }
-
-    pub async fn workspace_runtime(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> Result<Option<StoredRuntime>> {
-        let id = sqlx::query_scalar::<_, String>(
-            "SELECT runtime_id FROM runtimes WHERE workspace_id = ?",
-        )
-        .bind(&workspace_id.0)
-        .fetch_optional(&self.pool)
-        .await?;
-        match id {
-            Some(id) => self.runtime(&RuntimeId(id)).await,
-            None => Ok(None),
-        }
     }
 
     pub async fn command_processed(&self, command_id: &CommandId) -> Result<bool> {
