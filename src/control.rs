@@ -174,6 +174,21 @@ async fn heartbeat_loop(
             } else {
                 None
             };
+            let launch_receipt = if ready {
+                match driver.launch_receipt(&stored.runtime.runtime_id).await {
+                    Ok(receipt) => Some(receipt),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            runtime_id = %stored.runtime.runtime_id.0,
+                            "Failed to attest Runtime launch"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let control_access = if ready {
                 crate::access::issue_control(&stored.secret_key, sent_at).ok()
             } else {
@@ -211,6 +226,7 @@ async fn heartbeat_loop(
             };
             observed_runtimes.push(RuntimeObservation {
                 runtime: stored.runtime.clone(),
+                launch_receipt,
                 endpoint: stored.endpoint.clone(),
                 control_endpoint,
                 access,

@@ -652,6 +652,8 @@ mod tests {
                         volume_bytes: 10_737_418_240,
                         pids_limit: 256,
                     },
+                    security_profile_revision: "runtime-security-v1".into(),
+                    network_policy_revision: "runtime-network-v1".into(),
                 },
                 status: RuntimeStatus::Ready,
                 lease,

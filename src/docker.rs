@@ -5,10 +5,10 @@ use async_trait::async_trait;
 use praxis_protocol::{
     CreateRuntimeCommand, CreateSnapshotCommand, DeleteRuntimeCommand, DeleteSnapshotCommand,
     InspectRuntimeCommand, InspectSnapshotCommand, NodeId, RUNTIME_BOOTSTRAP_VERSION,
-    RenewRuntimeLeaseCommand, Runtime, RuntimeBootstrap, RuntimeId, RuntimeLifecycleCommand,
-    RuntimePrincipalAccess, RuntimeResources, RuntimeStatus, SafeCheckpoint, Snapshot,
-    SnapshotCommand, SnapshotStatus, StartRuntimeCommand, StopRuntimeCommand, UnixMillis,
-    WorkspaceActivity,
+    RenewRuntimeLeaseCommand, Runtime, RuntimeBootstrap, RuntimeId, RuntimeLaunchReceipt,
+    RuntimeLifecycleCommand, RuntimePrincipalAccess, RuntimeResources, RuntimeSpec, RuntimeStatus,
+    SafeCheckpoint, Snapshot, SnapshotCommand, SnapshotStatus, StartRuntimeCommand,
+    StopRuntimeCommand, UnixMillis, WorkspaceActivity,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use zeroize::{Zeroize, Zeroizing};
@@ -24,6 +25,8 @@ const RUNTIME_UID_GID: &str = "10001:10001";
 const RUNTIME_PORT: &str = "3000/tcp";
 const RUNTIME_ADMISSION_TRUST_BUNDLE_PATH: &str = "/run/praxis/admission-trust-bundle.json";
 const RUNTIME_SECCOMP_PROFILE: &str = "seccomp=builtin";
+const RUNTIME_SECURITY_PROFILE_REVISION: &str = "runtime-security-v1";
+const RUNTIME_NETWORK_POLICY_REVISION: &str = "runtime-network-v1";
 const RUNTIME_TMPFS: &str = "/tmp:rw,noexec,nosuid,nodev,size=256m";
 const RUNTIME_CORE_ULIMIT: &str = "core=0";
 const RUNTIME_NOFILE_ULIMIT: &str = "nofile=4096:4096";
@@ -356,6 +359,8 @@ impl EgressBrokerCreatePlan<'_> {
 
 #[derive(Deserialize)]
 struct DockerNetworkInspection {
+    #[serde(rename = "Id")]
+    id: String,
     #[serde(rename = "Name")]
     name: String,
     #[serde(rename = "Driver")]
@@ -386,6 +391,8 @@ struct DockerNetworkContainer {
 
 #[derive(Deserialize)]
 struct DockerContainerInspection {
+    #[serde(rename = "Id")]
+    id: String,
     #[serde(rename = "Name")]
     name: String,
     #[serde(rename = "Config")]
@@ -406,6 +413,8 @@ struct DockerContainerInspection {
 struct DockerContainerState {
     #[serde(rename = "Running")]
     running: bool,
+    #[serde(rename = "StartedAt")]
+    started_at: String,
 }
 
 #[derive(Deserialize)]
@@ -581,6 +590,7 @@ pub trait RuntimeDriver: Send + Sync {
     async fn active_runs(&self, runtime_id: &RuntimeId) -> Result<u32>;
     async fn principal_access(&self, runtime_id: &RuntimeId) -> Result<RuntimePrincipalAccess>;
     async fn control_endpoint(&self, runtime_id: &RuntimeId) -> Result<String>;
+    async fn launch_receipt(&self, runtime_id: &RuntimeId) -> Result<RuntimeLaunchReceipt>;
 }
 
 pub struct DockerRuntimeDriver {
@@ -764,6 +774,7 @@ impl DockerRuntimeDriver {
             ),
             "unsupported Runtime driver"
         );
+        validate_runtime_policy_revisions(&command.spec)?;
         ensure!(
             command.spec.image.digest.starts_with("sha256:")
                 && command.spec.image.digest.len() > "sha256:".len(),
@@ -1139,6 +1150,7 @@ impl DockerRuntimeDriver {
 
     async fn enforce_runtime_isolation(&self, stored: &StoredRuntime) -> Result<()> {
         let result = async {
+            self.verify_runtime_volume(stored).await?;
             self.verify_runtime_network(stored).await?;
             self.verify_runtime_container_network(stored).await?;
             self.verify_runtime_container_security(stored).await
@@ -1596,6 +1608,61 @@ impl RuntimeDriver for DockerRuntimeDriver {
         self.enforce_runtime_isolation(&stored).await?;
         runtime_endpoint(&stored.container_name, &self.control_advertise_host).await
     }
+
+    async fn launch_receipt(&self, runtime_id: &RuntimeId) -> Result<RuntimeLaunchReceipt> {
+        let stored = self.required(runtime_id).await?;
+        ensure!(
+            stored.runtime.status == RuntimeStatus::Ready,
+            "Runtime is not ready"
+        );
+        self.enforce_runtime_isolation(&stored).await?;
+
+        let container_raw =
+            docker(&["inspect", "--format", "{{json .}}", &stored.container_name]).await?;
+        let container: DockerContainerInspection = serde_json::from_str(&container_raw)
+            .context("Runtime container inspection is invalid")?;
+        ensure!(container.state.running, "Runtime container is not running");
+        ensure!(
+            valid_docker_resource_id(&container.id),
+            "Runtime workload identity is invalid"
+        );
+        let launched_at = OffsetDateTime::parse(&container.state.started_at, &Rfc3339)
+            .context("Runtime launch time is invalid")?
+            .unix_timestamp_nanos()
+            / 1_000_000;
+        let launched_at = i64::try_from(launched_at).context("Runtime launch time is invalid")?;
+        ensure!(launched_at > 0, "Runtime launch time is invalid");
+
+        let network_name = runtime_network_name(runtime_id)?;
+        let network_raw = docker(&[
+            "network",
+            "inspect",
+            "--format",
+            "{{json .}}",
+            &network_name,
+        ])
+        .await?;
+        let network: DockerNetworkInspection =
+            serde_json::from_str(&network_raw).context("Runtime network inspection is invalid")?;
+        ensure!(
+            valid_docker_resource_id(&network.id),
+            "Runtime network identity is invalid"
+        );
+
+        Ok(RuntimeLaunchReceipt {
+            runtime_id: stored.runtime.runtime_id.clone(),
+            node_id: self.node_id.clone(),
+            driver: stored.runtime.spec.driver,
+            image_digest: stored.runtime.spec.image.digest.clone(),
+            security_profile_revision: stored.runtime.spec.security_profile_revision.clone(),
+            network_policy_revision: stored.runtime.spec.network_policy_revision.clone(),
+            fencing_token: stored.runtime.lease.fencing_token,
+            workload_id: container.id,
+            volume_id: stored.volume_name,
+            network_id: network.id,
+            launched_at: UnixMillis(launched_at),
+        })
+    }
 }
 
 fn output(stored: &StoredRuntime) -> RuntimeCommandOutput {
@@ -1627,6 +1694,13 @@ fn owner_volume_name(runtime_owner_key: &str) -> Result<String> {
         "praxis-owner-{:x}-data",
         Sha256::digest(runtime_owner_key.as_bytes())
     ))
+}
+
+fn valid_docker_resource_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn runtime_publish_argument(bind_address: IpAddr) -> String {
@@ -2633,19 +2707,33 @@ fn validate_runtime_resources(resources: &RuntimeResources) -> Result<()> {
     Ok(())
 }
 
+fn validate_runtime_policy_revisions(spec: &RuntimeSpec) -> Result<()> {
+    ensure!(
+        spec.security_profile_revision == RUNTIME_SECURITY_PROFILE_REVISION,
+        "unsupported Runtime security profile revision"
+    );
+    ensure!(
+        spec.network_policy_revision == RUNTIME_NETWORK_POLICY_REVISION,
+        "unsupported Runtime network policy revision"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         DEVELOPMENT_GATEWAY_ALIAS, EGRESS_BROKER_CONTAINER, EGRESS_OUTBOUND_NETWORK,
         EgressBrokerCreatePlan, EgressOutboundNetworkPlan, RUNTIME_CORE_ULIMIT,
-        RUNTIME_NOFILE_ULIMIT, RUNTIME_SECCOMP_PROFILE, RUNTIME_TMPFS, RUNTIME_UID_GID,
+        RUNTIME_NETWORK_POLICY_REVISION, RUNTIME_NOFILE_ULIMIT, RUNTIME_SECCOMP_PROFILE,
+        RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_TMPFS, RUNTIME_UID_GID,
         RuntimeContainerExpectation, RuntimeCreatePlan, RuntimeNetworkPlan,
         ensure_image_available_with, owner_volume_name, runtime_publish_argument,
-        validate_docker_security_options, validate_docker_version, validate_pinned_image,
-        validate_runtime_bind_address, validate_runtime_container_networks,
-        validate_runtime_container_security, validate_runtime_network, validate_runtime_resources,
+        valid_docker_resource_id, validate_docker_security_options, validate_docker_version,
+        validate_pinned_image, validate_runtime_bind_address, validate_runtime_container_networks,
+        validate_runtime_container_security, validate_runtime_network,
+        validate_runtime_policy_revisions, validate_runtime_resources,
     };
-    use praxis_protocol::RuntimeResources;
+    use praxis_protocol::{OciImage, RuntimeDriverKind, RuntimeResources, RuntimeSpec};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -2697,6 +2785,40 @@ mod tests {
         assert_ne!(first, other);
         assert!(first.starts_with("praxis-owner-") && first.ends_with("-data"));
         assert!(!first.contains("owner-user-a"));
+    }
+
+    #[test]
+    fn runtime_policy_revisions_are_code_owned() {
+        let valid = RuntimeSpec {
+            driver: RuntimeDriverKind::Docker,
+            image: OciImage {
+                reference: "registry.example/runtime".into(),
+                digest: format!("sha256:{}", "a".repeat(64)),
+            },
+            resources: RuntimeResources {
+                cpu_millis: 1_000,
+                memory_bytes: 1 << 30,
+                volume_bytes: 10 << 30,
+                pids_limit: 256,
+            },
+            security_profile_revision: RUNTIME_SECURITY_PROFILE_REVISION.into(),
+            network_policy_revision: RUNTIME_NETWORK_POLICY_REVISION.into(),
+        };
+        validate_runtime_policy_revisions(&valid).unwrap();
+
+        let mut changed = valid.clone();
+        changed.security_profile_revision = "attacker-security".into();
+        assert!(validate_runtime_policy_revisions(&changed).is_err());
+        changed = valid;
+        changed.network_policy_revision = "attacker-network".into();
+        assert!(validate_runtime_policy_revisions(&changed).is_err());
+    }
+
+    #[test]
+    fn docker_resource_identity_is_canonical_lower_hex() {
+        assert!(valid_docker_resource_id(&"a".repeat(64)));
+        assert!(!valid_docker_resource_id(&"A".repeat(64)));
+        assert!(!valid_docker_resource_id("short"));
     }
 
     #[test]
@@ -2978,6 +3100,7 @@ mod tests {
     #[test]
     fn runtime_network_inspection_rejects_topology_drift() {
         let valid = r#"{
+            "Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "Name":"praxis-network-runtime-test",
             "Driver":"bridge",
             "Internal":true,
@@ -3022,6 +3145,7 @@ mod tests {
     #[test]
     fn development_gateway_is_the_only_additional_runtime_network_peer() {
         let valid = r#"{
+            "Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "Name":"praxis-network-runtime-test",
             "Driver":"bridge",
             "Internal":true,
@@ -3188,7 +3312,8 @@ mod tests {
                     {"Name": "nofile", "Soft": 4096, "Hard": 4096}
                 ]
             },
-            "State": {"Running": true},
+            "Id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "State": {"Running": true, "StartedAt": "2026-12-10T01:02:03.123456789Z"},
             "NetworkSettings": {
                 "Ports": {
                     "3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}]
