@@ -27,10 +27,13 @@ const RUNTIME_SECCOMP_PROFILE: &str = "seccomp=builtin";
 const RUNTIME_TMPFS: &str = "/tmp:rw,noexec,nosuid,nodev,size=256m";
 const RUNTIME_CORE_ULIMIT: &str = "core=0";
 const RUNTIME_NOFILE_ULIMIT: &str = "nofile=4096:4096";
+const OWNER_VOLUME_MOUNT: &str = "/owner";
+const RUNTIME_WORKSPACES_PATH: &str = "/workspaces";
+const RUNTIME_STATE_PATH: &str = "/var/lib/praxis";
+const RUNTIME_HOME_PATH: &str = "/home/praxis";
 const RUNTIME_OWNER_LABEL: &str = "io.praxis.runtime-owner";
 const RUNTIME_ID_LABEL: &str = "io.praxis.runtime";
 const VOLUME_OWNER_LABEL: &str = "io.praxis.runtime-owner";
-const VOLUME_RUNTIME_LABEL: &str = "io.praxis.runtime";
 const VOLUME_DISK_BYTES_LABEL: &str = "io.praxis.runtime.volume-bytes";
 const VOLUME_QUOTA_LABEL: &str = "io.praxis.runtime.volume-quota";
 const NETWORK_INTER_CONTAINER_OPTION: &str = "com.docker.network.bridge.enable_icc";
@@ -139,7 +142,7 @@ struct RuntimeCreatePlan<'a> {
     network_name: &'a str,
     runtime_owner_key: &'a str,
     runtime_id: &'a str,
-    mount: &'a str,
+    volume_name: &'a str,
     published_port: &'a str,
     cpus: &'a str,
     memory: &'a str,
@@ -164,9 +167,7 @@ impl RuntimeCreatePlan<'_> {
             "--user".to_string(),
             RUNTIME_UID_GID.to_string(),
             "--workdir".to_string(),
-            "/workspaces".to_string(),
-            "--mount".to_string(),
-            self.mount.to_string(),
+            RUNTIME_WORKSPACES_PATH.to_string(),
             "--publish".to_string(),
             self.published_port.to_string(),
             "--cpus".to_string(),
@@ -207,7 +208,28 @@ impl RuntimeCreatePlan<'_> {
             format!("NO_PROXY={EGRESS_NO_PROXY}"),
             "--env".to_string(),
             format!("no_proxy={EGRESS_NO_PROXY}"),
+            "--env".to_string(),
+            format!("HOME={RUNTIME_HOME_PATH}"),
+            "--env".to_string(),
+            format!("GOOSE_PATH_ROOT={RUNTIME_STATE_PATH}/goose"),
+            "--env".to_string(),
+            format!("XDG_CONFIG_HOME={RUNTIME_STATE_PATH}/config"),
+            "--env".to_string(),
+            format!("XDG_DATA_HOME={RUNTIME_STATE_PATH}/data"),
         ];
+        for (subpath, destination) in [
+            ("workspaces", RUNTIME_WORKSPACES_PATH),
+            ("runtime", RUNTIME_STATE_PATH),
+            ("home", RUNTIME_HOME_PATH),
+        ] {
+            arguments.extend([
+                "--mount".to_string(),
+                format!(
+                    "type=volume,src={},dst={destination},volume-subpath={subpath}",
+                    self.volume_name
+                ),
+            ]);
+        }
         if let Some(mount) = self.admission_trust_bundle_mount {
             arguments.extend([
                 "--mount".to_string(),
@@ -442,6 +464,8 @@ struct DockerContainerHostConfig {
     device_requests: Option<Vec<serde_json::Value>>,
     #[serde(rename = "Binds", default)]
     binds: Option<Vec<String>>,
+    #[serde(rename = "Mounts", default)]
+    mounts: Vec<DockerMountSpec>,
     #[serde(rename = "Links", default)]
     links: Option<Vec<String>>,
     #[serde(rename = "VolumesFrom", default)]
@@ -468,6 +492,26 @@ struct DockerContainerHostConfig {
     pids_limit: Option<i64>,
     #[serde(rename = "Ulimits", default)]
     ulimits: Option<Vec<DockerUlimit>>,
+}
+
+#[derive(Deserialize)]
+struct DockerMountSpec {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "Source")]
+    source: String,
+    #[serde(rename = "Target")]
+    target: String,
+    #[serde(rename = "ReadOnly")]
+    read_only: bool,
+    #[serde(rename = "VolumeOptions", default)]
+    volume_options: Option<DockerVolumeOptions>,
+}
+
+#[derive(Deserialize)]
+struct DockerVolumeOptions {
+    #[serde(rename = "Subpath", default)]
+    subpath: String,
 }
 
 #[derive(Deserialize)]
@@ -732,6 +776,7 @@ impl DockerRuntimeDriver {
         validate_runtime_resources(&command.spec.resources)?;
         self.store.claim_lease(&command.lease).await?;
         safe_component(&command.lease.runtime_owner_key.0)?;
+        let owner_volume_name = owner_volume_name(&command.lease.runtime_owner_key.0)?;
         let runtime = safe_component(&command.lease.runtime_id.0)?.to_owned();
         let created_at = now();
         let mut recreate = false;
@@ -771,7 +816,7 @@ impl DockerRuntimeDriver {
                         updated_at: created_at,
                     },
                     container_name: format!("praxis-runtime-{runtime}"),
-                    volume_name: format!("praxis-runtime-{runtime}-data"),
+                    volume_name: owner_volume_name,
                     secret_key: crate::access::RuntimeAccessSecret::generate()?,
                     endpoint: None,
                     last_checkpoint: None,
@@ -826,13 +871,12 @@ impl DockerRuntimeDriver {
             "--cpus",
             "0.250",
             "--entrypoint",
-            "/bin/chown",
+            "/bin/sh",
             "--mount",
-            &format!("type=volume,src={},dst=/workspaces", stored.volume_name),
+            &format!("type=volume,src={},dst={OWNER_VOLUME_MOUNT}", stored.volume_name),
             &image,
-            "-R",
-            RUNTIME_UID_GID,
-            "/workspaces",
+            "-c",
+            "set -eu; umask 077; mkdir -p /owner/workspaces /owner/runtime /owner/home; chown -R 10001:10001 /owner/workspaces /owner/runtime /owner/home; chmod 0700 /owner/workspaces /owner/runtime /owner/home",
         ])
         .await?;
 
@@ -842,7 +886,6 @@ impl DockerRuntimeDriver {
         );
         let memory = stored.runtime.spec.resources.memory_bytes.to_string();
         let pids = stored.runtime.spec.resources.pids_limit.to_string();
-        let mount = format!("type=volume,src={},dst=/workspaces", stored.volume_name);
         let admission_trust_bundle_mount = self.admission_trust_bundle_file.as_ref().map(|path| {
             format!(
                 "type=bind,src={},dst={RUNTIME_ADMISSION_TRUST_BUNDLE_PATH},readonly",
@@ -856,7 +899,7 @@ impl DockerRuntimeDriver {
             network_name: &network_name,
             runtime_owner_key: &stored.runtime.runtime_owner_key.0,
             runtime_id: &stored.runtime.runtime_id.0,
-            mount: &mount,
+            volume_name: &stored.volume_name,
             published_port: &published_port,
             cpus: &cpus,
             memory: &memory,
@@ -900,8 +943,6 @@ impl DockerRuntimeDriver {
                     "{VOLUME_OWNER_LABEL}={}",
                     stored.runtime.runtime_owner_key.0
                 ),
-                "--label".to_string(),
-                format!("{VOLUME_RUNTIME_LABEL}={}", stored.runtime.runtime_id.0),
                 "--label".to_string(),
                 format!("{VOLUME_DISK_BYTES_LABEL}={disk_bytes}"),
                 "--label".to_string(),
@@ -947,10 +988,6 @@ impl DockerRuntimeDriver {
         ensure!(
             label(VOLUME_OWNER_LABEL) == Some(stored.runtime.runtime_owner_key.0.as_str()),
             "Runtime volume belongs to another Runtime owner"
-        );
-        ensure!(
-            label(VOLUME_RUNTIME_LABEL) == Some(stored.runtime.runtime_id.0.as_str()),
-            "Runtime volume belongs to another Runtime"
         );
         let disk_bytes = stored.runtime.spec.resources.volume_bytes;
         let expected_disk_bytes = disk_bytes.to_string();
@@ -1378,7 +1415,7 @@ impl DockerRuntimeDriver {
                 stored.runtime.spec.image.reference, stored.runtime.spec.image.digest
             );
             let mount = format!(
-                "type=volume,src={},dst=/workspaces,readonly",
+                "type=volume,src={},dst={RUNTIME_WORKSPACES_PATH},readonly,volume-subpath=workspaces",
                 stored.volume_name
             );
             let mut child = Command::new("docker")
@@ -1410,7 +1447,7 @@ impl DockerRuntimeDriver {
                     &mount,
                     &image,
                     "-C",
-                    "/workspaces",
+                    RUNTIME_WORKSPACES_PATH,
                     "-cf",
                     "-",
                     ".",
@@ -1582,6 +1619,14 @@ fn safe_component(value: &str) -> Result<&str> {
 
 fn runtime_network_name(runtime_id: &RuntimeId) -> Result<String> {
     Ok(format!("praxis-network-{}", safe_component(&runtime_id.0)?))
+}
+
+fn owner_volume_name(runtime_owner_key: &str) -> Result<String> {
+    safe_component(runtime_owner_key)?;
+    Ok(format!(
+        "praxis-owner-{:x}-data",
+        Sha256::digest(runtime_owner_key.as_bytes())
+    ))
 }
 
 fn runtime_publish_argument(bind_address: IpAddr) -> String {
@@ -2254,6 +2299,19 @@ fn validate_runtime_container_security(
     expected_environment.insert("https_proxy".to_string(), EGRESS_PROXY_URL.to_string());
     expected_environment.insert("NO_PROXY".to_string(), EGRESS_NO_PROXY.to_string());
     expected_environment.insert("no_proxy".to_string(), EGRESS_NO_PROXY.to_string());
+    expected_environment.insert("HOME".to_string(), RUNTIME_HOME_PATH.to_string());
+    expected_environment.insert(
+        "GOOSE_PATH_ROOT".to_string(),
+        format!("{RUNTIME_STATE_PATH}/goose"),
+    );
+    expected_environment.insert(
+        "XDG_CONFIG_HOME".to_string(),
+        format!("{RUNTIME_STATE_PATH}/config"),
+    );
+    expected_environment.insert(
+        "XDG_DATA_HOME".to_string(),
+        format!("{RUNTIME_STATE_PATH}/data"),
+    );
     if expected.admission_trust_bundle_file.is_some() {
         expected_environment.insert(
             "PRAXIS_ADMISSION_TRUST_BUNDLE_FILE".to_string(),
@@ -2311,6 +2369,7 @@ fn validate_runtime_container_security(
             && host.sysctls.as_ref().is_none_or(BTreeMap::is_empty),
         "Runtime container exposes a forbidden host or device attachment"
     );
+    validate_runtime_mount_specs(&host.mounts, expected)?;
     ensure!(
         host.restart_policy.name == "no",
         "Runtime container restart policy must be controlled by Node"
@@ -2473,23 +2532,29 @@ fn validate_runtime_mounts(
     expected: &RuntimeContainerExpectation<'_>,
 ) -> Result<()> {
     let expected_count = if expected.admission_trust_bundle_file.is_some() {
-        2
+        4
     } else {
-        1
+        3
     };
     ensure!(
         mounts.len() == expected_count,
         "Runtime container has an unexpected mount"
     );
-    ensure!(
-        mounts.iter().any(|mount| {
-            mount.kind == "volume"
-                && mount.name == expected.volume_name
-                && mount.destination == "/workspaces"
-                && mount.read_write
-        }),
-        "Runtime container Runtime volume does not match"
-    );
+    for destination in [
+        RUNTIME_WORKSPACES_PATH,
+        RUNTIME_STATE_PATH,
+        RUNTIME_HOME_PATH,
+    ] {
+        ensure!(
+            mounts.iter().any(|mount| {
+                mount.kind == "volume"
+                    && mount.name == expected.volume_name
+                    && mount.destination == destination
+                    && mount.read_write
+            }),
+            "Runtime container owner volume layout does not match"
+        );
+    }
     if let Some(path) = expected.admission_trust_bundle_file {
         let source = path.to_string_lossy();
         ensure!(
@@ -2500,6 +2565,53 @@ fn validate_runtime_mounts(
                     && !mount.read_write
             }),
             "Runtime Admission Trust Bundle mount does not match"
+        );
+    }
+    Ok(())
+}
+
+fn validate_runtime_mount_specs(
+    mounts: &[DockerMountSpec],
+    expected: &RuntimeContainerExpectation<'_>,
+) -> Result<()> {
+    let expected_count = if expected.admission_trust_bundle_file.is_some() {
+        4
+    } else {
+        3
+    };
+    ensure!(
+        mounts.len() == expected_count,
+        "Runtime container mount specification changed"
+    );
+    for (subpath, target) in [
+        ("workspaces", RUNTIME_WORKSPACES_PATH),
+        ("runtime", RUNTIME_STATE_PATH),
+        ("home", RUNTIME_HOME_PATH),
+    ] {
+        ensure!(
+            mounts.iter().any(|mount| {
+                mount.kind == "volume"
+                    && mount.source == expected.volume_name
+                    && mount.target == target
+                    && !mount.read_only
+                    && mount
+                        .volume_options
+                        .as_ref()
+                        .is_some_and(|options| options.subpath == subpath)
+            }),
+            "Runtime container owner volume subpath changed"
+        );
+    }
+    if let Some(path) = expected.admission_trust_bundle_file {
+        ensure!(
+            mounts.iter().any(|mount| {
+                mount.kind == "bind"
+                    && mount.source == path.to_string_lossy().as_ref()
+                    && mount.target == RUNTIME_ADMISSION_TRUST_BUNDLE_PATH
+                    && mount.read_only
+                    && mount.volume_options.is_none()
+            }),
+            "Runtime Admission Trust Bundle mount specification changed"
         );
     }
     Ok(())
@@ -2528,10 +2640,10 @@ mod tests {
         EgressBrokerCreatePlan, EgressOutboundNetworkPlan, RUNTIME_CORE_ULIMIT,
         RUNTIME_NOFILE_ULIMIT, RUNTIME_SECCOMP_PROFILE, RUNTIME_TMPFS, RUNTIME_UID_GID,
         RuntimeContainerExpectation, RuntimeCreatePlan, RuntimeNetworkPlan,
-        ensure_image_available_with, runtime_publish_argument, validate_docker_security_options,
-        validate_docker_version, validate_pinned_image, validate_runtime_bind_address,
-        validate_runtime_container_networks, validate_runtime_container_security,
-        validate_runtime_network, validate_runtime_resources,
+        ensure_image_available_with, owner_volume_name, runtime_publish_argument,
+        validate_docker_security_options, validate_docker_version, validate_pinned_image,
+        validate_runtime_bind_address, validate_runtime_container_networks,
+        validate_runtime_container_security, validate_runtime_network, validate_runtime_resources,
     };
     use praxis_protocol::RuntimeResources;
     use std::sync::{
@@ -2573,6 +2685,18 @@ mod tests {
         .unwrap();
 
         assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn owner_volume_identity_is_stable_and_does_not_expose_the_owner_key() {
+        let first = owner_volume_name("owner-user-a").unwrap();
+        let second = owner_volume_name("owner-user-a").unwrap();
+        let other = owner_volume_name("owner-user-b").unwrap();
+
+        assert_eq!(first, second);
+        assert_ne!(first, other);
+        assert!(first.starts_with("praxis-owner-") && first.ends_with("-data"));
+        assert!(!first.contains("owner-user-a"));
     }
 
     #[test]
@@ -2628,7 +2752,7 @@ mod tests {
             network_name: "praxis-network-test",
             runtime_owner_key: "owner-test",
             runtime_id: "runtime-test",
-            mount: "type=volume,src=test,dst=/workspaces",
+            volume_name: "test",
             published_port: "127.0.0.1::3000",
             cpus: "1.000",
             memory: "1073741824",
@@ -2685,6 +2809,21 @@ mod tests {
             "--env",
             "no_proxy=127.0.0.1,localhost"
         ));
+        for expected in [
+            "type=volume,src=test,dst=/workspaces,volume-subpath=workspaces",
+            "type=volume,src=test,dst=/var/lib/praxis,volume-subpath=runtime",
+            "type=volume,src=test,dst=/home/praxis,volume-subpath=home",
+        ] {
+            assert!(has_pair(&arguments, "--mount", expected));
+        }
+        for expected in [
+            "HOME=/home/praxis",
+            "GOOSE_PATH_ROOT=/var/lib/praxis/goose",
+            "XDG_CONFIG_HOME=/var/lib/praxis/config",
+            "XDG_DATA_HOME=/var/lib/praxis/data",
+        ] {
+            assert!(has_pair(&arguments, "--env", expected));
+        }
         assert!(!arguments.iter().any(|argument| {
             matches!(
                 argument.as_str(),
@@ -2744,7 +2883,7 @@ mod tests {
             network_name: "praxis-network-test",
             runtime_owner_key: "owner-test",
             runtime_id: "runtime-test",
-            mount: "type=volume,src=test,dst=/workspaces",
+            volume_name: "test",
             published_port: "127.0.0.1::3000",
             cpus: "1.000",
             memory: "1073741824",
@@ -2775,7 +2914,7 @@ mod tests {
             network_name: "praxis-network-test",
             runtime_owner_key: "owner-test",
             runtime_id: "runtime-test",
-            mount: "type=volume,src=test,dst=/workspaces",
+            volume_name: "test",
             published_port: "127.0.0.1::3000",
             cpus: "1.000",
             memory: "1073741824",
@@ -2980,7 +3119,11 @@ mod tests {
                     "HTTPS_PROXY=http://praxis-egress:32100",
                     "https_proxy=http://praxis-egress:32100",
                     "NO_PROXY=127.0.0.1,localhost",
-                    "no_proxy=127.0.0.1,localhost"
+                    "no_proxy=127.0.0.1,localhost",
+                    "HOME=/home/praxis",
+                    "GOOSE_PATH_ROOT=/var/lib/praxis/goose",
+                    "XDG_CONFIG_HOME=/var/lib/praxis/config",
+                    "XDG_DATA_HOME=/var/lib/praxis/data"
                 ],
                 "Labels": {
                     "io.praxis.runtime-owner": "owner-test",
@@ -3003,6 +3146,29 @@ mod tests {
                 "Devices": [],
                 "DeviceRequests": null,
                 "Binds": null,
+                "Mounts": [
+                    {
+                        "Type": "volume",
+                        "Source": "praxis-runtime-runtime-test-data",
+                        "Target": "/workspaces",
+                        "ReadOnly": false,
+                        "VolumeOptions": {"Subpath": "workspaces"}
+                    },
+                    {
+                        "Type": "volume",
+                        "Source": "praxis-runtime-runtime-test-data",
+                        "Target": "/var/lib/praxis",
+                        "ReadOnly": false,
+                        "VolumeOptions": {"Subpath": "runtime"}
+                    },
+                    {
+                        "Type": "volume",
+                        "Source": "praxis-runtime-runtime-test-data",
+                        "Target": "/home/praxis",
+                        "ReadOnly": false,
+                        "VolumeOptions": {"Subpath": "home"}
+                    }
+                ],
                 "Links": null,
                 "VolumesFrom": null,
                 "ExtraHosts": null,
@@ -3028,13 +3194,29 @@ mod tests {
                     "3000/tcp": [{"HostIp": "127.0.0.1", "HostPort": "49152"}]
                 }
             },
-            "Mounts": [{
-                "Type": "volume",
-                "Name": "praxis-runtime-runtime-test-data",
-                "Source": "/var/lib/docker/volumes/praxis-runtime-runtime-test-data/_data",
-                "Destination": "/workspaces",
-                "RW": true
-            }]
+            "Mounts": [
+                {
+                    "Type": "volume",
+                    "Name": "praxis-runtime-runtime-test-data",
+                    "Source": "/var/lib/docker/volumes/praxis-runtime-runtime-test-data/_data/workspaces",
+                    "Destination": "/workspaces",
+                    "RW": true
+                },
+                {
+                    "Type": "volume",
+                    "Name": "praxis-runtime-runtime-test-data",
+                    "Source": "/var/lib/docker/volumes/praxis-runtime-runtime-test-data/_data/runtime",
+                    "Destination": "/var/lib/praxis",
+                    "RW": true
+                },
+                {
+                    "Type": "volume",
+                    "Name": "praxis-runtime-runtime-test-data",
+                    "Source": "/var/lib/docker/volumes/praxis-runtime-runtime-test-data/_data/home",
+                    "Destination": "/home/praxis",
+                    "RW": true
+                }
+            ]
         });
         validate_runtime_container_security(&valid.to_string(), &expected).unwrap();
 
@@ -3053,6 +3235,10 @@ mod tests {
                     "https_proxy=http://praxis-egress:32100",
                     "NO_PROXY=127.0.0.1,localhost",
                     "no_proxy=127.0.0.1,localhost",
+                    "HOME=/home/praxis",
+                    "GOOSE_PATH_ROOT=/var/lib/praxis/goose",
+                    "XDG_CONFIG_HOME=/var/lib/praxis/config",
+                    "XDG_DATA_HOME=/var/lib/praxis/data",
                     "AWS_SECRET_ACCESS_KEY=attacker-controlled"
                 ]),
             ),
@@ -3085,6 +3271,10 @@ mod tests {
             changed(
                 "/HostConfig/Binds",
                 serde_json::json!(["/var/run/docker.sock:/var/run/docker.sock"]),
+            ),
+            changed(
+                "/HostConfig/Mounts/0/VolumeOptions/Subpath",
+                serde_json::json!("home"),
             ),
             changed(
                 "/HostConfig/ExtraHosts",
