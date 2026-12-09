@@ -29,12 +29,18 @@ pub async fn run(
     relay: Arc<RelayManager>,
     runtime_volume: Option<RuntimeVolumeConfig>,
     signed_message_admission: bool,
+    root_certificates: Vec<reqwest::Certificate>,
 ) {
-    let client = match reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(30))
-        .build()
-    {
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .https_only(control_url.starts_with("https://"));
+    for certificate in root_certificates {
+        builder = builder.add_root_certificate(certificate);
+    }
+    let client = match builder.build() {
         Ok(client) => client,
         Err(error) => {
             tracing::error!(%error, "Failed to initialize Control HTTP client");
@@ -243,6 +249,13 @@ async fn heartbeat_loop(
         let observed_snapshots = match store.list_snapshots().await {
             Ok(snapshots) => snapshots
                 .into_iter()
+                .filter(|stored| {
+                    matches!(
+                        stored.snapshot.status,
+                        praxis_protocol::SnapshotStatus::Ready
+                            | praxis_protocol::SnapshotStatus::Failed
+                    )
+                })
                 .map(|stored| stored.snapshot)
                 .collect(),
             Err(error) => {

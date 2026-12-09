@@ -1259,6 +1259,7 @@ dependencies = [
  "tokio",
  "tokio-rusqlite",
  "tokio-tungstenite",
+ "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -1270,8 +1271,8 @@ dependencies = [
 
 [[package]]
 name = "praxis-protocol"
-version = "8.0.1"
-source = "git+https://github.com/domainry/praxis-protocol?rev=cde1148#cde11481e0270ce9e2cdf77201492a989fcde718"
+version = "9.0.1"
+source = "git+https://github.com/domainry/praxis-protocol?rev=9f02ae9#9f02ae972f45d22b7fd4b70e0be5d6b9ac429086"
 dependencies = [
  "serde",
  "serde_json",

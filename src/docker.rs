@@ -1,3 +1,4 @@
+use crate::artifact_upload::ArtifactUploader;
 use crate::egress::{EgressPolicyStore, RuntimeEgressGrant};
 use crate::state::{NodeStore, StoredRuntime, StoredSnapshot};
 use anyhow::{Context, Result, bail, ensure};
@@ -616,6 +617,7 @@ pub struct DockerRuntimeDriver {
     development_identity_container: Option<String>,
     development_gateway_container: Option<String>,
     development_git_broker_container: Option<String>,
+    artifact_uploader: Option<Arc<dyn ArtifactUploader>>,
 }
 
 impl DockerRuntimeDriver {
@@ -647,7 +649,13 @@ impl DockerRuntimeDriver {
             development_identity_container,
             development_gateway_container,
             development_git_broker_container,
+            artifact_uploader: None,
         }
+    }
+
+    pub fn with_artifact_uploader(mut self, uploader: Arc<dyn ArtifactUploader>) -> Self {
+        self.artifact_uploader = Some(uploader);
+        self
     }
 
     pub async fn preflight(&self) -> Result<()> {
@@ -1422,6 +1430,15 @@ impl DockerRuntimeDriver {
 
     async fn create_snapshot(&self, command: CreateSnapshotCommand) -> Result<Snapshot> {
         self.validate_lease(&command.lease)?;
+        ensure!(
+            command.upload.purpose == praxis_protocol::ArtifactUploadPurpose::RuntimeSnapshot
+                && command.upload.runtime_id == command.lease.runtime_id
+                && command.upload.snapshot_id == command.snapshot_id
+                && command.upload.node_id == self.node_id
+                && command.upload.max_bytes > 0
+                && command.upload.expires_at.0 > now().0,
+            "Snapshot upload capability does not match the Runtime"
+        );
         self.store.claim_lease(&command.lease).await?;
         let mut stored = self.required(&command.lease.runtime_id).await?;
         ensure!(
@@ -1451,6 +1468,7 @@ impl DockerRuntimeDriver {
                     existing.snapshot.runtime_owner_key == command.lease.runtime_owner_key
                         && existing.snapshot.runtime_id == command.lease.runtime_id
                         && existing.snapshot.source_node_id == self.node_id
+                        && existing.snapshot.fencing_token == command.lease.fencing_token
                         && existing.snapshot.checkpoint == command.checkpoint,
                     "snapshot_id was already used for another snapshot"
                 );
@@ -1466,8 +1484,10 @@ impl DockerRuntimeDriver {
                     runtime_owner_key: command.lease.runtime_owner_key,
                     runtime_id: command.lease.runtime_id,
                     source_node_id: self.node_id.clone(),
+                    fencing_token: command.lease.fencing_token,
                     checkpoint: command.checkpoint,
                     status: SnapshotStatus::Creating,
+                    artifact_upload_id: None,
                     content_digest: None,
                     size_bytes: None,
                     created_at: now(),
@@ -1482,12 +1502,42 @@ impl DockerRuntimeDriver {
         }
         stored_snapshot.archive_path = archive_path.clone();
         stored_snapshot.snapshot.status = SnapshotStatus::Creating;
+        stored_snapshot.snapshot.artifact_upload_id = None;
+        stored_snapshot.snapshot.content_digest = None;
+        stored_snapshot.snapshot.size_bytes = None;
         self.store.save_snapshot(&stored_snapshot).await?;
-        if !tokio::fs::try_exists(&archive_path).await? {
-            self.write_snapshot_archive(&stored, &archive_path).await?;
+        let upload = async {
+            if !tokio::fs::try_exists(&archive_path).await? {
+                self.write_snapshot_archive(&stored, &archive_path).await?;
+            }
+            let (content_digest, size_bytes) = digest_file(&archive_path).await?;
+            ensure!(
+                size_bytes > 0 && size_bytes <= command.upload.max_bytes,
+                "Snapshot archive exceeds the upload capability"
+            );
+            let uploader = self
+                .artifact_uploader
+                .as_ref()
+                .context("Artifact upload is unavailable")?;
+            let receipt = uploader
+                .upload(command.upload, &archive_path, &content_digest, size_bytes)
+                .await?;
+            Ok::<_, anyhow::Error>((receipt, content_digest, size_bytes))
         }
-        let (content_digest, size_bytes) = digest_file(&archive_path).await?;
+        .await;
+        let (receipt, content_digest, size_bytes) = match upload {
+            Ok(value) => value,
+            Err(error) => {
+                stored_snapshot.snapshot.status = SnapshotStatus::Failed;
+                stored_snapshot.snapshot.artifact_upload_id = None;
+                stored_snapshot.snapshot.content_digest = None;
+                stored_snapshot.snapshot.size_bytes = None;
+                self.store.save_snapshot(&stored_snapshot).await?;
+                return Err(error);
+            }
+        };
         stored_snapshot.snapshot.status = SnapshotStatus::Ready;
+        stored_snapshot.snapshot.artifact_upload_id = Some(receipt.upload_id);
         stored_snapshot.snapshot.content_digest = Some(content_digest);
         stored_snapshot.snapshot.size_bytes = Some(size_bytes);
         self.store.save_snapshot(&stored_snapshot).await?;

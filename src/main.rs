@@ -1,5 +1,6 @@
 mod access;
 mod api;
+mod artifact_upload;
 mod capabilities;
 mod control;
 mod control_commands;
@@ -33,6 +34,10 @@ struct Args {
     node_id: Option<String>,
     #[arg(long)]
     control_url: Option<String>,
+    #[arg(long)]
+    control_ca_bundle_file: Option<PathBuf>,
+    #[arg(long, default_value_t = false)]
+    development: bool,
     #[arg(long)]
     control_enrollment_key_file: Option<PathBuf>,
     #[arg(long)]
@@ -149,6 +154,13 @@ async fn main() -> Result<()> {
         return runtime_gateway::run(gateway).await;
     }
     let placement = args.node_placement()?;
+    let control_url = args
+        .control_url
+        .as_deref()
+        .map(|value| artifact_upload::validate_control_origin(value, args.development))
+        .transpose()?
+        .map(|value| value.as_str().trim_end_matches('/').to_string());
+    let control_root_certificates = control_root_certificates(&args, control_url.as_deref())?;
     ensure!(
         valid_advertise_host(&args.runtime_advertise_host),
         "--runtime-advertise-host must be a hostname or IP address"
@@ -179,7 +191,7 @@ async fn main() -> Result<()> {
         .map(validate_development_service_container)
         .transpose()?;
     ensure!(
-        args.control_url.is_none()
+        control_url.is_none()
             || (runtime_admission_trust_bundle_file.is_some()
                 && control_command_verifier.is_some()),
         "Control-managed Nodes require Runtime Admission and Control Command trust bundles"
@@ -217,7 +229,18 @@ async fn main() -> Result<()> {
     let signing_identity = Arc::new(identity::NodeSigningIdentity::load(&args.data_dir)?);
     let relay_manager = Arc::new(relay::RelayManager::default());
     let node_id = store.resolve_node_id(args.node_id).await?;
-    let driver = Arc::new(docker::DockerRuntimeDriver::new(
+    let artifact_uploader = control_url
+        .as_deref()
+        .map(|value| {
+            artifact_upload::ControlArtifactUploader::new(
+                value,
+                args.development,
+                &control_root_certificates,
+            )
+        })
+        .transpose()?
+        .map(Arc::new);
+    let mut driver_value = docker::DockerRuntimeDriver::new(
         store.clone(),
         node_id,
         args.runtime_bind_address,
@@ -230,7 +253,11 @@ async fn main() -> Result<()> {
         runtime_development_identity_container,
         runtime_development_gateway_container,
         runtime_development_git_broker_container,
-    ));
+    );
+    if let Some(uploader) = artifact_uploader {
+        driver_value = driver_value.with_artifact_uploader(uploader);
+    }
+    let driver = Arc::new(driver_value);
     driver.preflight().await?;
     driver.reconcile().await?;
     let egress_driver = driver.clone();
@@ -245,7 +272,7 @@ async fn main() -> Result<()> {
         }
     });
     tokio::spawn(host_power::monitor(store.clone(), driver.clone()));
-    if let Some(control_url) = args.control_url.clone() {
+    if let Some(control_url) = control_url {
         let control_enrollment_key_file = args
             .control_enrollment_key_file
             .or_else(|| {
@@ -269,6 +296,7 @@ async fn main() -> Result<()> {
             relay_manager,
             runtime_volume.clone(),
             signed_message_admission,
+            control_root_certificates,
         ));
     }
     let app = api::router(
@@ -310,6 +338,50 @@ fn nonempty_environment(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn control_root_certificates(
+    args: &Args,
+    control_url: Option<&str>,
+) -> Result<Vec<reqwest::Certificate>> {
+    let path = args
+        .control_ca_bundle_file
+        .clone()
+        .or_else(|| nonempty_environment("PRAXIS_CONTROL_CA_BUNDLE_FILE").map(PathBuf::from));
+    if control_url.is_none() {
+        ensure!(
+            path.is_none(),
+            "Control CA Bundle cannot be configured without --control-url"
+        );
+        return Ok(Vec::new());
+    }
+    if control_url.is_some_and(|value| value.starts_with("http://")) {
+        ensure!(
+            path.is_none(),
+            "Control CA Bundle cannot be used with development HTTP"
+        );
+        return Ok(Vec::new());
+    }
+    let Some(path) = path else {
+        return Ok(Vec::new());
+    };
+    ensure!(
+        path.is_absolute(),
+        "Control CA Bundle path must be absolute"
+    );
+    let encoded = path.to_string_lossy();
+    ensure!(
+        !encoded.contains([',', '\r', '\n', '\0']),
+        "Control CA Bundle path contains unsupported characters"
+    );
+    let payload = secure_file::read_public_bytes(&path, "Control CA Bundle", 1 << 20)?;
+    let certificates = reqwest::Certificate::from_pem_bundle(&payload)
+        .context("Control CA Bundle must contain PEM certificates")?;
+    ensure!(
+        !certificates.is_empty(),
+        "Control CA Bundle must contain at least one certificate"
+    );
+    Ok(certificates)
 }
 
 fn admission_trust_bundle_file(args: &Args) -> Result<Option<PathBuf>> {
