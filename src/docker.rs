@@ -49,6 +49,7 @@ const EGRESS_PROXY_URL: &str = "http://praxis-egress:32100";
 const EGRESS_NO_PROXY: &str = "127.0.0.1,localhost";
 const EGRESS_BROKER_LABEL: &str = "io.praxis.egress-broker";
 const DEVELOPMENT_GATEWAY_ALIAS: &str = "praxis-model";
+const DEVELOPMENT_GIT_BROKER_ALIAS: &str = "praxis-git-broker";
 
 pub struct RuntimeEgressConfig {
     broker_image: String,
@@ -152,6 +153,7 @@ struct RuntimeCreatePlan<'a> {
     pids: &'a str,
     admission_trust_bundle_mount: Option<&'a str>,
     development_gateway_host: Option<&'a str>,
+    development_git_broker_host: Option<&'a str>,
     image: &'a str,
 }
 
@@ -244,6 +246,12 @@ impl RuntimeCreatePlan<'_> {
         arguments.push(self.image.to_string());
         if let Some(host) = self.development_gateway_host {
             arguments.extend(["--development-gateway-host".to_string(), host.to_string()]);
+        }
+        if let Some(host) = self.development_git_broker_host {
+            arguments.extend([
+                "--development-git-broker-host".to_string(),
+                host.to_string(),
+            ]);
         }
         arguments
     }
@@ -581,6 +589,7 @@ struct RuntimeContainerExpectation<'a> {
     image_environment: &'a [String],
     admission_trust_bundle_file: Option<&'a Path>,
     development_gateway_container: Option<&'a str>,
+    development_git_broker_container: Option<&'a str>,
 }
 
 #[async_trait]
@@ -604,6 +613,7 @@ pub struct DockerRuntimeDriver {
     runtime_egress: RuntimeEgressConfig,
     admission_trust_bundle_file: Option<PathBuf>,
     development_gateway_container: Option<String>,
+    development_git_broker_container: Option<String>,
 }
 
 impl DockerRuntimeDriver {
@@ -619,6 +629,7 @@ impl DockerRuntimeDriver {
         runtime_egress: RuntimeEgressConfig,
         admission_trust_bundle_file: Option<PathBuf>,
         development_gateway_container: Option<String>,
+        development_git_broker_container: Option<String>,
     ) -> Self {
         Self {
             store,
@@ -631,6 +642,7 @@ impl DockerRuntimeDriver {
             runtime_egress,
             admission_trust_bundle_file,
             development_gateway_container,
+            development_git_broker_container,
         }
     }
 
@@ -648,6 +660,12 @@ impl DockerRuntimeDriver {
             ensure!(
                 container_exists(container).await && container_running(container).await,
                 "Development Gateway container is unavailable"
+            );
+        }
+        if let Some(container) = &self.development_git_broker_container {
+            ensure!(
+                container_exists(container).await && container_running(container).await,
+                "Development Git Broker container is unavailable"
             );
         }
         self.ensure_egress_broker().await?;
@@ -920,6 +938,10 @@ impl DockerRuntimeDriver {
                 .development_gateway_container
                 .as_ref()
                 .map(|_| DEVELOPMENT_GATEWAY_ALIAS),
+            development_git_broker_host: self
+                .development_git_broker_container
+                .as_ref()
+                .map(|_| DEVELOPMENT_GIT_BROKER_ALIAS),
             image: &image,
         };
         docker_owned(&plan.arguments()).await.with_context(|| {
@@ -1076,6 +1098,27 @@ impl DockerRuntimeDriver {
                 .await?;
             }
         }
+        if let Some(container) = &self.development_git_broker_container {
+            if !inspected
+                .containers
+                .values()
+                .any(|attached| attached.name == *container)
+            {
+                ensure!(
+                    container_exists(container).await && container_running(container).await,
+                    "Development Git Broker container is unavailable"
+                );
+                docker(&[
+                    "network",
+                    "connect",
+                    "--alias",
+                    DEVELOPMENT_GIT_BROKER_ALIAS,
+                    &network_name,
+                    container,
+                ])
+                .await?;
+            }
+        }
         self.verify_runtime_network(stored).await
     }
 
@@ -1097,6 +1140,7 @@ impl DockerRuntimeDriver {
             self.bind_address,
             &stored.container_name,
             self.development_gateway_container.as_deref(),
+            self.development_git_broker_container.as_deref(),
         )
     }
 
@@ -1144,6 +1188,7 @@ impl DockerRuntimeDriver {
                 image_environment: &image_environment,
                 admission_trust_bundle_file: self.admission_trust_bundle_file.as_deref(),
                 development_gateway_container: self.development_gateway_container.as_deref(),
+                development_git_broker_container: self.development_git_broker_container.as_deref(),
             },
         )
     }
@@ -1302,6 +1347,9 @@ impl DockerRuntimeDriver {
             ])
             .await?;
             if let Some(container) = &self.development_gateway_container {
+                docker(&["network", "disconnect", &network_name, container]).await?;
+            }
+            if let Some(container) = &self.development_git_broker_container {
                 docker(&["network", "disconnect", &network_name, container]).await?;
             }
             docker(&["network", "rm", &network_name]).await?;
@@ -2234,6 +2282,7 @@ fn validate_runtime_network(
     host_binding: IpAddr,
     container_name: &str,
     development_gateway_container: Option<&str>,
+    development_git_broker_container: Option<&str>,
 ) -> Result<()> {
     let inspected: DockerNetworkInspection =
         serde_json::from_str(raw).context("Runtime network inspection is invalid")?;
@@ -2276,11 +2325,9 @@ fn validate_runtime_network(
         "Runtime network host binding does not match the Node configuration"
     );
     ensure!(
-        (1..=if development_gateway_container.is_some() {
-            3
-        } else {
-            2
-        })
+        (1..=(2
+            + usize::from(development_gateway_container.is_some())
+            + usize::from(development_git_broker_container.is_some())))
             .contains(&inspected.containers.len())
             && inspected
                 .containers
@@ -2290,12 +2337,19 @@ fn validate_runtime_network(
                 container.name == container_name
                     || container.name == EGRESS_BROKER_CONTAINER
                     || development_gateway_container == Some(container.name.as_str())
+                    || development_git_broker_container == Some(container.name.as_str())
             })
             && development_gateway_container.is_none_or(|gateway| {
                 inspected
                     .containers
                     .values()
                     .any(|container| container.name == gateway)
+            })
+            && development_git_broker_container.is_none_or(|broker| {
+                inspected
+                    .containers
+                    .values()
+                    .any(|container| container.name == broker)
             }),
         "Runtime network contains an unexpected container"
     );
@@ -2334,15 +2388,19 @@ fn validate_runtime_container_security(
         inspected.config.working_dir == "/workspaces",
         "Runtime container must use the isolated Runtime workspace root"
     );
-    let expected_arguments = expected
-        .development_gateway_container
-        .map(|_| {
-            vec![
-                "--development-gateway-host".to_string(),
-                DEVELOPMENT_GATEWAY_ALIAS.to_string(),
-            ]
-        })
-        .unwrap_or_default();
+    let mut expected_arguments = Vec::new();
+    if expected.development_gateway_container.is_some() {
+        expected_arguments.extend([
+            "--development-gateway-host".to_string(),
+            DEVELOPMENT_GATEWAY_ALIAS.to_string(),
+        ]);
+    }
+    if expected.development_git_broker_container.is_some() {
+        expected_arguments.extend([
+            "--development-git-broker-host".to_string(),
+            DEVELOPMENT_GIT_BROKER_ALIAS.to_string(),
+        ]);
+    }
     ensure!(
         inspected.args == expected_arguments,
         "Runtime container Gateway development arguments do not match Node policy"
@@ -2722,10 +2780,10 @@ fn validate_runtime_policy_revisions(spec: &RuntimeSpec) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVELOPMENT_GATEWAY_ALIAS, EGRESS_BROKER_CONTAINER, EGRESS_OUTBOUND_NETWORK,
-        EgressBrokerCreatePlan, EgressOutboundNetworkPlan, RUNTIME_CORE_ULIMIT,
-        RUNTIME_NETWORK_POLICY_REVISION, RUNTIME_NOFILE_ULIMIT, RUNTIME_SECCOMP_PROFILE,
-        RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_TMPFS, RUNTIME_UID_GID,
+        DEVELOPMENT_GATEWAY_ALIAS, DEVELOPMENT_GIT_BROKER_ALIAS, EGRESS_BROKER_CONTAINER,
+        EGRESS_OUTBOUND_NETWORK, EgressBrokerCreatePlan, EgressOutboundNetworkPlan,
+        RUNTIME_CORE_ULIMIT, RUNTIME_NETWORK_POLICY_REVISION, RUNTIME_NOFILE_ULIMIT,
+        RUNTIME_SECCOMP_PROFILE, RUNTIME_SECURITY_PROFILE_REVISION, RUNTIME_TMPFS, RUNTIME_UID_GID,
         RuntimeContainerExpectation, RuntimeCreatePlan, RuntimeNetworkPlan,
         ensure_image_available_with, owner_volume_name, runtime_publish_argument,
         valid_docker_resource_id, validate_docker_security_options, validate_docker_version,
@@ -2881,6 +2939,7 @@ mod tests {
             pids: "256",
             admission_trust_bundle_mount: None,
             development_gateway_host: None,
+            development_git_broker_host: None,
             image: "registry.example/runtime@sha256:digest",
         }
         .arguments();
@@ -3012,6 +3071,7 @@ mod tests {
             pids: "256",
             admission_trust_bundle_mount: Some(mount),
             development_gateway_host: None,
+            development_git_broker_host: None,
             image: "registry.example/runtime@sha256:digest",
         }
         .arguments();
@@ -3030,7 +3090,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_create_plan_pins_development_gateway_alias() {
+    fn runtime_create_plan_pins_development_service_aliases() {
         let arguments = RuntimeCreatePlan {
             container_name: "praxis-runtime-test",
             network_name: "praxis-network-test",
@@ -3043,16 +3103,19 @@ mod tests {
             pids: "256",
             admission_trust_bundle_mount: None,
             development_gateway_host: Some(DEVELOPMENT_GATEWAY_ALIAS),
+            development_git_broker_host: Some(DEVELOPMENT_GIT_BROKER_ALIAS),
             image: "registry.example/runtime@sha256:digest",
         }
         .arguments();
 
         assert_eq!(
-            arguments[arguments.len() - 3..],
+            arguments[arguments.len() - 5..],
             [
                 "registry.example/runtime@sha256:digest",
                 "--development-gateway-host",
                 DEVELOPMENT_GATEWAY_ALIAS,
+                "--development-git-broker-host",
+                DEVELOPMENT_GIT_BROKER_ALIAS,
             ]
         );
         assert!(!arguments.iter().any(|argument| argument.contains("TOKEN")));
@@ -3123,6 +3186,7 @@ mod tests {
                 "127.0.0.1".parse().unwrap(),
                 "praxis-runtime-runtime-test",
                 None,
+                None,
             )
         };
         validate(valid).unwrap();
@@ -3169,6 +3233,7 @@ mod tests {
                 "127.0.0.1".parse().unwrap(),
                 "praxis-runtime-runtime-test",
                 Some("praxis-model-development"),
+                None,
             )
         };
         validate(valid).unwrap();
@@ -3183,6 +3248,7 @@ mod tests {
                 "runtime-test",
                 "127.0.0.1".parse().unwrap(),
                 "praxis-runtime-runtime-test",
+                None,
                 None,
             )
             .is_err()
@@ -3231,6 +3297,7 @@ mod tests {
             image_environment: &image_environment,
             admission_trust_bundle_file: None,
             development_gateway_container: None,
+            development_git_broker_container: None,
         };
         let valid = serde_json::json!({
             "Name": "/praxis-runtime-runtime-test",

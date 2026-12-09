@@ -62,6 +62,8 @@ struct Args {
     #[arg(long)]
     runtime_development_gateway_container: Option<String>,
     #[arg(long)]
+    runtime_development_git_broker_container: Option<String>,
+    #[arg(long)]
     runtime_volume_driver: Option<String>,
     #[arg(long)]
     runtime_volume_quota_option: Option<String>,
@@ -164,6 +166,11 @@ async fn main() -> Result<()> {
         .as_deref()
         .map(validate_development_gateway_container)
         .transpose()?;
+    let runtime_development_git_broker_container = args
+        .runtime_development_git_broker_container
+        .as_deref()
+        .map(validate_development_gateway_container)
+        .transpose()?;
     ensure!(
         args.control_url.is_none()
             || (runtime_admission_trust_bundle_file.is_some()
@@ -214,6 +221,7 @@ async fn main() -> Result<()> {
         runtime_egress,
         runtime_admission_trust_bundle_file,
         runtime_development_gateway_container,
+        runtime_development_git_broker_container,
     ));
     driver.preflight().await?;
     driver.reconcile().await?;
