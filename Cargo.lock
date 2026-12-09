@@ -1270,8 +1270,8 @@ dependencies = [
 
 [[package]]
 name = "praxis-protocol"
-version = "5.0.0"
-source = "git+https://github.com/domainry/praxis-protocol?rev=3b26bb549ddc7ea7e07cd5310dcb7a3807570b9f#3b26bb549ddc7ea7e07cd5310dcb7a3807570b9f"
+version = "6.0.0"
+source = "git+https://github.com/domainry/praxis-protocol?rev=7bd695166582#7bd695166582ac8c270fe05bd3fd23ceff1af081"
 dependencies = [
  "serde",
  "serde_json",

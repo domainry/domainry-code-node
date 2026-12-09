@@ -8,24 +8,25 @@ Node 的 `node.db` 只保存单机可重建的 Node Identity、Runtime/Fencing�
 
 - Node 不再配置 `praxis-secret` Endpoint、长期 Token 或 Caller ID。
 - Node 不调用 Secret Lease/Redeem，不解析 Provider Credential，也不把模型 Secret 写入 Runtime Bootstrap。
-- Node 已固定消费 `praxis-protocol v4` 的不可变 Source Revision。一次性 Runtime Bootstrap 只包含 Runtime ID、不透明 Runtime Owner Key、Runtime Access Secret 和一次性 Runtime Identity Bootstrap；Model、Repository、Guard、Usage、Code Event、Tenant/User 自报字段均已从 Node 启动链物理删除。正式制品发布时必须把同一 Revision 提升为版本 Tag，不允许换回 path/replace。
+- Node 已固定消费正式发布的 `praxis-protocol v6.0.0`。一次性 Runtime Bootstrap 只包含 Runtime ID、不透明 Runtime Owner Key、Runtime Access Secret 和一次性 Runtime Identity Bootstrap；Model、Repository、Guard、Usage、Code Event、Tenant/User 自报字段均已从 Node 启动链物理删除，不允许换回 path/replace。
 - Native Model 必须经 `praxis-llm-gateway`；私有仓库 Credential 必须由 Runtime 侧的专用短期 Git Broker 处理。Node 不接收 Workspace Policy、Model Route、Repository Credential Reference 或 Secret ID。
 - Runtime 容器不能取得云厂商 Credential、Secret Service Credential、Provider/LLM Token 或其他用户的数据。
 - Enrollment、Node Signing、本地 API 凭据和 Egress Policy 原文统一使用安全文件读取：拒绝符号链接、多硬链接、非普通文件、不安全目录/权限、打开或读取竞态和超限内容；文件、最终路径和父目录在读取完成后再次对账。Unix 使用 `O_NOFOLLOW|O_CLOEXEC`；Windows 使用 `OPEN_REPARSE_POINT` 和 `GetFileInformationByHandle` 对账 Volume/File Index/Link Count/Size/LastWriteTime。私钥编码/解码缓存、Enrollment HMAC Key、本地 API Token 和 Policy 原文使用离开作用域清零的内存类型；Router 只保留本地 API Token 的 SHA-256 摘要。
 - Node 已删除 Usage、Guard、Code Event Endpoint 和全部企业长期 Token/Service Credential；Runtime 不再收到价格、额度或企业 Service Capability。Node 只按 Control 的强类型命令一次性交付短期 Identity Bootstrap，不能读取 Runtime 私钥，也不能把该 Bootstrap 写进持久化 Volume、镜像层或环境变量。
+- Control 下发的整份 Heartbeat Response 必须使用独立 Ed25519 Command Key 签名，并绑定目标 Node、当前 Heartbeat Sequence、30 秒有效期和完整命令列表。Node 只持有 `praxis-control-command-trust-bundle-v1` 公钥 Bundle，验签失败时不递增序号、不执行命令；Enrollment HMAC 和 Node 自己的 Heartbeat Key 都不能冒充 Control Command Key。
 - Enterprise 部署可通过 `--runtime-admission-trust-bundle-file` 或 `PRAXIS_RUNTIME_ADMISSION_TRUST_BUNDLE_FILE` 提供部署系统已经落盘的只读 Admission 公钥 Bundle。Node 只做安全文件检查并以只读 Bind Mount 挂到 `/run/praxis/admission-trust-bundle.json`；它不解析企业策略、不联网取 Key、不持有 Guard Token，也不把 Bundle 塞回 Runtime Bootstrap。Coding-only 不配置该文件。
 - `/health` 以外的本地 HTTP 路由统一要求恰好一个 `x-praxis-node-token`；Token 只以 SHA-256 Digest 保存在 Middleware State 并使用常量时间比较，重复 Header、非法 UTF-8、错误 Token 和旧 `x-domainry-node-token` 一律拒绝。
 - Runtime 不再注入 `host.docker.internal:host-gateway`；临时 Runtime Volume Ownership 和 Snapshot Helper 固定 `--network none`、最小 Capability、只读根文件系统及 CPU/Memory/PID 上限。
-- 每个用户 Runtime 使用按 `runtime_id` 唯一命名的持久化 Runtime Volume 和 Docker internal bridge Network。Volume 挂载到 `/workspaces`，供同一用户 Runtime 内的多个 Workspace 使用；Node 只校验不透明 Runtime Owner Key 与 Runtime ID，不接触 Tenant/User 明文。Runtime 容器只能连接这一张专属网络；网络中只允许该 Runtime 和固定 Egress Broker，Runtime 被附加第二张网络、出现第三个容器或 Broker 缺失时，Node 会停止 Runtime 并拒绝继续操作。
+- 每个用户使用按不透明 Runtime Owner Key 摘要稳定命名的持久化 Owner Volume，每个物理 Runtime 使用独立 Docker internal bridge Network。Volume 仅以精确 Subpath 分别挂载 `/workspaces`、`/var/lib/praxis` 和 `/home/praxis`；Node 不接触 Tenant/User 明文。Runtime 容器只能连接这一张专属网络；网络中只允许该 Runtime 和固定 Egress Broker，Runtime 被附加第二张网络、出现第三个容器或 Broker 缺失时，Node 会停止 Runtime 并拒绝继续操作。
 - 专属网络关闭 IPv6、没有默认公网路由，但允许 Runtime 与已验证 Broker 通信；Runtime 发布端口只能绑定 Node 回环地址。Docker Desktop 29.10.1 的真实探针已证明 internal network 下回环发布端口仍可由 Node 访问，而 Runtime 直连公网和 `169.254.169.254` 均失败。Node 要求 Docker Engine 28 或更高版本，避免旧版 Docker 的 localhost 发布端口被同一二层网络访问。
 - Container Create、Replay、Reconcile、Start、Inspect、Snapshot 和 Control Endpoint 不再只相信同名容器或网络标签；Node 每次都重新读取完整 Docker Inspect，核对固定非 root User、镜像 Digest、Runtime Owner/Runtime Label、镜像基线环境、唯一 Node 注入环境、只读根、私有 PID/IPC/UTS/Cgroup Namespace、Drop ALL、Seccomp、No New Privileges、Init、资源上限、Ulimit、Tmpfs、Restart Policy、唯一回环端口和精确 Mount。任何 Privileged、Host Namespace、Device、Docker Socket、HostPath、Extra Host、额外网络/端口/环境或其他用户 Volume 漂移都会先停止 Runtime，再 fail closed。
 - Runtime 强制 `--log-driver none`，避免不可信 Prompt、代码、工具结果、Provider 错误或误输出 Token 被 Docker 默认日志驱动长期持久化到 Node；需要的低敏运行状态必须走独立的类型化 Monitoring 合同，不能恢复容器正文日志采集。
-- Node 上报 `supportsEncryptedRelay=true`，只接受 v4 `ConnectRelayCommand`。Control 必须使用 Identity Service Principal 和 Runtime Principal 申请 `relay_node_tunnel` Ticket，并把 Ticket 绑定到 Node 注册的 Ed25519 Holder Key；Node 为每次 WebSocket Upgrade 生成绑定 Method、HTTPS Public URI、Ticket Hash、短时间窗和唯一 JTI 的 DPoP Proof。共享 HMAC、普通 Bearer Tunnel 和 Query Ticket 均不存在。
+- Node 上报 `supportsEncryptedRelay=true`，只接受 v6 `ConnectRelayCommand`。Control 必须使用 Identity Service Principal 和 Runtime Principal 申请 `relay_node_tunnel` Ticket，并把 Ticket 绑定到 Node 注册的 Ed25519 Holder Key；Node 为每次 WebSocket Upgrade 生成绑定 Method、HTTPS Public URI、Ticket Hash、短时间窗和唯一 JTI 的 DPoP Proof。共享 HMAC、普通 Bearer Tunnel 和 Query Ticket 均不存在。
 - Relay 转发正文继续使用 Node 生成的 Runtime 短期访问令牌派生 `praxis-relay-http-v1` AES-256-GCM Key；请求方法、Runtime API 路径、正文、响应头和响应块对 Relay 保持不透明。Node 仅允许 `/praxis/v1/`、固定方法与有界 Body/Frame/并发，拒绝路径穿越、跨 Runtime 消息和上游错误详情反射。
 
 - Runtime Access Secret 使用 32 字节 CSPRNG 生成并以 canonical base64url 保存，不再使用随机位数不足的 UUIDv7；Rust 类型的 `Debug` 固定脱敏，持久化读取拒绝旧/非规范格式，Bootstrap JSON、Activity Token 和 Curl Config 临时缓冲在离开作用域时清零。该 Secret 只属于一个用户 Runtime，不是平台共享凭据；Node 数据目录不会挂入 Runtime，Runtime 只在一次性 Bootstrap 中取得自己的值。
 
-Node 的 Runtime 生命周期、Fencing、Volume、Network 和 Snapshot 已切换为“一个 Runtime Owner 一个 Runtime、Runtime 内多个 Workspace”的 v3 模型。可信 Tenant/User Runtime Principal 的 Runtime 兑换与 Node Observation 回报仍未接线；Egress 授权因此暂时只使用 Node 从 Docker 网络读取的 `runtime_id + source IP`，不把请求字段或手填 Tenant/User 标签伪装成可信身份。Kubernetes Driver、节点级防火墙和 Relay Node Tunnel 仍是开放项。
+Node 的 Runtime 生命周期、Fencing、Volume、Network 和 Snapshot 使用“一个 Runtime Owner 一个 Runtime、Runtime 内多个 Workspace”的 v6 模型。可信 Tenant/User Runtime Principal、签名 Launch Receipt 和 Relay Node Tunnel 已接入；Egress 授权仍只使用 Node 从 Docker 网络读取的 `runtime_id + source IP`，不把请求字段或手填 Tenant/User 标签伪装成可信身份。节点级宿主防火墙仍是开放项。
 
 ## Runtime Egress Broker 数据面
 
@@ -70,17 +71,20 @@ praxis-node \
   --data-dir ~/.praxis-node \
   --control-url https://control.example.com \
   --control-enrollment-key-file ~/.praxis-node/control-enrollment-key \
+  --control-command-trust-bundle-file ~/.praxis-node/control-command-trust-bundle.json \
+  --runtime-admission-trust-bundle-file ~/.praxis-node/runtime-admission-trust-bundle.json \
   --runtime-egress-broker-image registry.example/praxis-node@sha256:<digest> \
   --runtime-egress-destination api.openai.com
 ```
 
-Enterprise Node 只额外接收非敏感、只读的公钥 Bundle 文件；文件必须是绝对路径、普通文件、不可被 group/other 写入，父目录也不可被 group/other 写入：
+Enterprise Node 只额外接收非敏感、只读的 Guard Admission 与 Control Command 公钥 Bundle；文件必须是绝对路径、普通文件、不可被 group/other 写入，父目录也不可被 group/other 写入：
 
 ```bash
 praxis-node \
   --data-dir /var/lib/praxis-node \
   --control-url https://control.example.com \
   --control-enrollment-key-file /run/secrets/praxis-node-enrollment-key \
+  --control-command-trust-bundle-file /etc/praxis/control-command-trust-bundle.json \
   --runtime-admission-trust-bundle-file /etc/praxis/admission-trust-bundle.json \
   --runtime-egress-broker-image registry.example/praxis-node@sha256:<digest> \
   --runtime-egress-destination api.openai.com
@@ -93,10 +97,11 @@ praxis-node \
 ./package.sh ./target/x86_64-pc-windows-msvc/release/praxis-node.exe windows x86_64
 ```
 
-安装器接收 Control URL、Node 自己的 Enrollment Key、不可变 Broker 镜像和逗号分隔的显式 Egress Host；不接受 Guard、Usage、Secret、Console 或 Code Event Endpoint/Token：
+安装器接收 HTTPS Control URL、Node 自己的 Enrollment Key、两份只读公钥 Bundle、不可变 Broker 镜像和逗号分隔的显式 Egress Host；不接受 Guard、Usage、Secret、Console 或 Code Event Endpoint/Token：
 
 ```bash
 ./install.sh https://control.example.com ./control-enrollment-key \
+  ./control-command-trust-bundle.json ./runtime-admission-trust-bundle.json \
   registry.example/praxis-node@sha256:<digest> \
   api.openai.com,github.com
 ```

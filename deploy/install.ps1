@@ -1,10 +1,16 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^https?://[A-Za-z0-9._:/?=&-]+$')]
+    [ValidatePattern('^https://[A-Za-z0-9._:/?=&-]+$')]
     [string]$ControlUrl,
     [Parameter(Mandatory = $true)]
     [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
     [string]$ControlEnrollmentKeyFile,
+    [Parameter(Mandatory = $true)]
+    [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+    [string]$ControlCommandTrustBundleFile,
+    [Parameter(Mandatory = $true)]
+    [ValidateScript({ Test-Path -LiteralPath $_ -PathType Leaf })]
+    [string]$RuntimeAdmissionTrustBundleFile,
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^(?:sha256:[0-9a-f]{64}|[A-Za-z0-9._/-]+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64})$')]
     [string]$RuntimeEgressBrokerImage,
@@ -22,6 +28,8 @@ $DataDir = Join-Path $InstallRoot 'data'
 $Destination = Join-Path $InstallRoot 'praxis-node.exe'
 $TemporaryBinary = Join-Path $InstallRoot '.praxis-node.installing.exe'
 $ControlEnrollmentKeyDestination = Join-Path $DataDir 'control-enrollment-key'
+$ControlCommandTrustBundleDestination = Join-Path $DataDir 'control-command-trust-bundle.json'
+$RuntimeAdmissionTrustBundleDestination = Join-Path $DataDir 'runtime-admission-trust-bundle.json'
 $TaskName = 'Praxis Node'
 
 New-Item -ItemType Directory -Force -Path $InstallRoot, $DataDir | Out-Null
@@ -39,9 +47,11 @@ if (Test-Path -LiteralPath $Destination) {
 }
 Move-Item -LiteralPath $TemporaryBinary -Destination $Destination
 Copy-Item -LiteralPath $ControlEnrollmentKeyFile -Destination $ControlEnrollmentKeyDestination -Force
+Copy-Item -LiteralPath $ControlCommandTrustBundleFile -Destination $ControlCommandTrustBundleDestination -Force
+Copy-Item -LiteralPath $RuntimeAdmissionTrustBundleFile -Destination $RuntimeAdmissionTrustBundleDestination -Force
 
 $EgressArguments = ($RuntimeEgressDestination | ForEach-Object { "--runtime-egress-destination `"$_`"" }) -join ' '
-$Arguments = "--data-dir `"$DataDir`" --control-url `"$ControlUrl`" --control-enrollment-key-file `"$ControlEnrollmentKeyDestination`" --runtime-egress-broker-image `"$RuntimeEgressBrokerImage`" $EgressArguments"
+$Arguments = "--data-dir `"$DataDir`" --control-url `"$ControlUrl`" --control-enrollment-key-file `"$ControlEnrollmentKeyDestination`" --control-command-trust-bundle-file `"$ControlCommandTrustBundleDestination`" --runtime-admission-trust-bundle-file `"$RuntimeAdmissionTrustBundleDestination`" --runtime-egress-broker-image `"$RuntimeEgressBrokerImage`" $EgressArguments"
 $Action = New-ScheduledTaskAction -Execute $Destination -Argument $Arguments
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Principal = New-ScheduledTaskPrincipal -UserId $CurrentSid -LogonType Interactive -RunLevel Limited

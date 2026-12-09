@@ -2,6 +2,7 @@ mod access;
 mod api;
 mod capabilities;
 mod control;
+mod control_commands;
 mod docker;
 mod egress;
 mod host_power;
@@ -34,6 +35,8 @@ struct Args {
     control_url: Option<String>,
     #[arg(long)]
     control_enrollment_key_file: Option<PathBuf>,
+    #[arg(long)]
+    control_command_trust_bundle_file: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = PlacementKind::Local)]
     placement: PlacementKind,
     #[arg(long)]
@@ -155,14 +158,17 @@ async fn main() -> Result<()> {
         "--runtime-control-advertise-host must be a hostname or IP address"
     );
     let runtime_admission_trust_bundle_file = admission_trust_bundle_file(&args)?;
+    let control_command_verifier = control_command_verifier(&args)?;
     let runtime_development_gateway_container = args
         .runtime_development_gateway_container
         .as_deref()
         .map(validate_development_gateway_container)
         .transpose()?;
     ensure!(
-        args.control_url.is_none() || runtime_admission_trust_bundle_file.is_some(),
-        "Control-managed Nodes require a Runtime Admission Trust Bundle"
+        args.control_url.is_none()
+            || (runtime_admission_trust_bundle_file.is_some()
+                && control_command_verifier.is_some()),
+        "Control-managed Nodes require Runtime Admission and Control Command trust bundles"
     );
     let signed_message_admission = runtime_admission_trust_bundle_file.is_some();
     let runtime_volume_driver = args
@@ -243,6 +249,7 @@ async fn main() -> Result<()> {
             placement,
             signing_identity,
             enrollment_identity,
+            control_command_verifier.expect("Control-managed Node verifier was validated"),
             relay_manager,
             runtime_volume.clone(),
             signed_message_admission,
@@ -316,6 +323,29 @@ fn admission_trust_bundle_file(args: &Args) -> Result<Option<PathBuf>> {
         "Runtime Admission Trust Bundle must be a JSON object"
     );
     Ok(Some(path))
+}
+
+fn control_command_verifier(
+    args: &Args,
+) -> Result<Option<Arc<control_commands::ControlCommandVerifier>>> {
+    let path = args.control_command_trust_bundle_file.clone().or_else(|| {
+        nonempty_environment("PRAXIS_CONTROL_COMMAND_TRUST_BUNDLE_FILE").map(PathBuf::from)
+    });
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    ensure!(
+        path.is_absolute(),
+        "Control Command Trust Bundle path must be absolute"
+    );
+    let encoded = path.to_string_lossy();
+    ensure!(
+        !encoded.contains([',', '\r', '\n', '\0']),
+        "Control Command Trust Bundle path contains unsupported characters"
+    );
+    Ok(Some(Arc::new(
+        control_commands::ControlCommandVerifier::load(&path)?,
+    )))
 }
 
 fn local_api_token(data_dir: &Path) -> Result<Zeroizing<String>> {

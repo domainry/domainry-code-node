@@ -1,4 +1,5 @@
 use crate::capabilities;
+use crate::control_commands::ControlCommandVerifier;
 use crate::docker::{RuntimeDriver, RuntimeVolumeConfig};
 use crate::identity::{NodeEnrollmentIdentity, NodeSigningIdentity};
 use crate::relay::RelayManager;
@@ -24,6 +25,7 @@ pub async fn run(
     placement: NodePlacement,
     identity: Arc<NodeSigningIdentity>,
     enrollment: Arc<NodeEnrollmentIdentity>,
+    command_verifier: Arc<ControlCommandVerifier>,
     relay: Arc<RelayManager>,
     runtime_volume: Option<RuntimeVolumeConfig>,
     signed_message_admission: bool,
@@ -63,6 +65,7 @@ pub async fn run(
                     &data_dir,
                     response.heartbeat_interval_seconds,
                     &identity,
+                    &command_verifier,
                     &relay,
                     runtime_volume.as_ref(),
                     signed_message_admission,
@@ -123,6 +126,7 @@ async fn heartbeat_loop(
     data_dir: &std::path::Path,
     interval_seconds: u32,
     identity: &Arc<NodeSigningIdentity>,
+    command_verifier: &Arc<ControlCommandVerifier>,
     relay: &Arc<RelayManager>,
     runtime_volume: Option<&RuntimeVolumeConfig>,
     signed_message_admission: bool,
@@ -285,6 +289,11 @@ async fn heartbeat_loop(
         .await
         {
             Ok(response) => {
+                let node_id = request.node_id.clone();
+                if let Err(error) = command_verifier.verify(&node_id, sequence, &response, now()) {
+                    tracing::error!(%error, sequence, "Control command response verification failed");
+                    return;
+                }
                 sequence = sequence.saturating_add(1);
                 for command in response.commands {
                     let _ = execute_command(store, driver, identity, relay, command).await;
