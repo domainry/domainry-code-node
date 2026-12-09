@@ -1,11 +1,11 @@
 [package]
-name = "domainry-code-node"
+name = "praxis-node"
 version = "0.1.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "Apache-2.0"
-description = "Domainry Code node runtime service"
-repository = "https://github.com/domainry/domainry-code-node"
+description = "Praxis node runtime service"
+repository = "https://github.com/domainry/praxis-node"
 
 [dependencies]
 aes-gcm = "0.10"
@@ -14,22 +14,29 @@ async-trait = "0.1.92"
 axum = "0.8.9"
 base64 = "0.22"
 clap = { version = "4.6.10", features = ["derive"] }
-domainry-code-protocol = { version = "2.8.0", git = "https://github.com/domainry/domainry-code-protocol.git", tag = "v2.8.0" }
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 futures-util = "0.3"
+getrandom = "0.4"
 hmac = "0.12"
-rand_core = { version = "0.6", features = ["getrandom"] }
+libc = "0.2"
+praxis-protocol = { git = "https://github.com/domainry/praxis-protocol", version = "4.0.0", rev = "854adb4ab1beced8dcdf0e5397ba1f94afc527b3" }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 sha2 = "0.10"
-sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite"], default-features = false }
+subtle = "2.6.1"
 tokio = { version = "1.54.1", features = ["full"] }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-rusqlite = { version = "0.10", features = ["bundled"] }
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+url = "2"
 uuid = { version = "1.26.1", features = ["v7"] }
+zeroize = "1"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.58.0", features = ["Win32_System_Power"] }
+windows = { version = "0.58.0", features = ["Win32_Storage_FileSystem", "Win32_System_Power"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 

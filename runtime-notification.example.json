@@ -1,7 +1,0 @@
-{
-  "identityEndpoint": "http://host.docker.internal:31800",
-  "eventEndpoint": "http://host.docker.internal:31800/console-code-events/v1/events",
-  "applicationKey": "domainry-runtime",
-  "audience": "domainry-console",
-  "serviceCredentialFile": "code-event-service-credential"
-}

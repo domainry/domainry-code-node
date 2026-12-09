@@ -1,5 +1,5 @@
-use crate::docker::WorkspaceVolumeConfig;
-use domainry_code_protocol::{
+use crate::docker::RuntimeVolumeConfig;
+use praxis_protocol::{
     CpuArchitecture, NodeCapabilities, NodeResources, OperatingSystem, RuntimeDriverKind,
 };
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use std::process::Command;
 
 pub fn collect(
     data_dir: &Path,
-    workspace_volume: Option<&WorkspaceVolumeConfig>,
-    relay_connected: bool,
+    runtime_volume: Option<&RuntimeVolumeConfig>,
+    signed_message_admission: bool,
 ) -> NodeCapabilities {
     let cpu_total_millis = std::thread::available_parallelism()
         .map(|count| count.get() as u64 * 1000)
@@ -17,14 +17,20 @@ pub fn collect(
     let (memory_total_bytes, memory_available_bytes) = memory();
     let (disk_total_bytes, disk_available_bytes) = disk(data_dir);
     let mut labels = BTreeMap::new();
-    if let Some(config) = workspace_volume {
+    if let Some(config) = runtime_volume {
         labels.insert(
-            "domainry.io/workspace-volume-hard-quota".to_string(),
+            "io.praxis.runtime-volume-hard-quota".to_string(),
             "true".to_string(),
         );
         labels.insert(
-            "domainry.io/workspace-volume-driver".to_string(),
+            "io.praxis.runtime-volume-driver".to_string(),
             config.driver().to_string(),
+        );
+    }
+    if signed_message_admission {
+        labels.insert(
+            "io.praxis.runtime-message-admission".to_string(),
+            "signed-artifact-v1".to_string(),
         );
     }
     NodeCapabilities {
@@ -39,13 +45,14 @@ pub fn collect(
             disk_total_bytes,
             disk_available_bytes,
         },
-        max_active_runtimes: 1,
+        max_active_runtimes: u32::try_from((cpu_total_millis / 1000).clamp(1, 1024))
+            .unwrap_or(1024),
         supports_persistent_volumes: true,
         supports_snapshots: true,
         supports_migration_source: false,
         supports_migration_target: false,
         supports_direct_connection: true,
-        supports_encrypted_relay: relay_connected,
+        supports_encrypted_relay: true,
         labels,
     }
 }
@@ -122,7 +129,7 @@ fn disk(path: &Path) -> (u64, u64) {
 #[cfg(target_os = "windows")]
 fn disk(path: &Path) -> (u64, u64) {
     powershell_numbers(
-        "$item=Get-Item -LiteralPath $env:DOMAINRY_CAPABILITY_PATH; $drive=Get-PSDrive -Name $item.PSDrive.Name; [Console]::WriteLine($drive.Used + $drive.Free); [Console]::WriteLine($drive.Free)",
+        "$item=Get-Item -LiteralPath $env:PRAXIS_CAPABILITY_PATH; $drive=Get-PSDrive -Name $item.PSDrive.Name; [Console]::WriteLine($drive.Used + $drive.Free); [Console]::WriteLine($drive.Free)",
         Some(path),
     )
 }
@@ -132,7 +139,7 @@ fn powershell_numbers(script: &str, path: Option<&Path>) -> (u64, u64) {
     let mut command = Command::new("powershell.exe");
     command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
     if let Some(path) = path {
-        command.env("DOMAINRY_CAPABILITY_PATH", path);
+        command.env("PRAXIS_CAPABILITY_PATH", path);
     }
     let Ok(output) = command.output() else {
         return (0, 0);

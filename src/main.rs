@@ -3,28 +3,32 @@ mod api;
 mod capabilities;
 mod control;
 mod docker;
-mod guard;
+mod egress;
 mod host_power;
 mod identity;
-mod notification;
 mod relay;
-mod source;
+mod secure_file;
 mod state;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, ValueEnum};
-use domainry_code_protocol::NodePlacement;
+use clap::{Parser, Subcommand, ValueEnum};
+use praxis_protocol::NodePlacement;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zeroize::Zeroizing;
 
 const NODE_PORT: u16 = 31888;
 
 #[derive(Debug, Parser)]
-#[command(name = "domainry-code-node")]
+#[command(name = "praxis-node")]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     #[arg(long, default_value_os_t = default_data_dir())]
     data_dir: PathBuf,
+    #[arg(long)]
+    node_id: Option<String>,
     #[arg(long)]
     control_url: Option<String>,
     #[arg(long)]
@@ -50,25 +54,24 @@ struct Args {
     #[arg(long)]
     runtime_control_advertise_host: Option<String>,
     #[arg(long)]
-    workspace_volume_driver: Option<String>,
+    runtime_admission_trust_bundle_file: Option<PathBuf>,
     #[arg(long)]
-    workspace_volume_quota_option: Option<String>,
-    #[arg(long = "workspace-volume-option")]
-    workspace_volume_options: Vec<String>,
+    runtime_development_gateway_container: Option<String>,
     #[arg(long)]
-    runtime_guard_file: Option<PathBuf>,
+    runtime_volume_driver: Option<String>,
     #[arg(long)]
-    runtime_notification_file: Option<PathBuf>,
-    #[arg(long, default_value = "http://127.0.0.1:31942")]
-    secret_endpoint: String,
+    runtime_volume_quota_option: Option<String>,
+    #[arg(long = "runtime-volume-option")]
+    runtime_volume_options: Vec<String>,
     #[arg(long)]
-    secret_token_file: Option<PathBuf>,
-    #[arg(long, default_value = "http://127.0.0.1:31941")]
-    usage_endpoint: String,
-    #[arg(long)]
-    usage_token_file: Option<PathBuf>,
-    #[arg(long, default_value = "domainry-code-node")]
-    source_caller_id: String,
+    runtime_egress_broker_image: Option<String>,
+    #[arg(long = "runtime-egress-destination")]
+    runtime_egress_destinations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+enum Command {
+    Egress(egress::EgressArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -116,20 +119,23 @@ fn default_data_dir() -> PathBuf {
         return std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("Domainry")
-            .join("CodeNode");
+            .join("Praxis")
+            .join("Node");
     }
     #[cfg(not(target_os = "windows"))]
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
-        .join(".domainry-code-node")
+        .join(".praxis-node")
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
     let args = Args::parse();
+    if let Some(Command::Egress(egress)) = args.command.clone() {
+        return egress::run(egress).await;
+    }
     let placement = args.node_placement()?;
     ensure!(
         valid_advertise_host(&args.runtime_advertise_host),
@@ -143,57 +149,49 @@ async fn main() -> Result<()> {
         valid_advertise_host(&runtime_control_advertise_host),
         "--runtime-control-advertise-host must be a hostname or IP address"
     );
-    let workspace_volume_driver = args
-        .workspace_volume_driver
-        .or_else(|| nonempty_environment("DOMAINRY_WORKSPACE_VOLUME_DRIVER"));
-    let workspace_volume_quota_option = args
-        .workspace_volume_quota_option
-        .or_else(|| nonempty_environment("DOMAINRY_WORKSPACE_VOLUME_QUOTA_OPTION"));
-    let workspace_volume_options = if args.workspace_volume_options.is_empty() {
-        match nonempty_environment("DOMAINRY_WORKSPACE_VOLUME_OPTIONS") {
+    let runtime_admission_trust_bundle_file = admission_trust_bundle_file(&args)?;
+    let runtime_development_gateway_container = args
+        .runtime_development_gateway_container
+        .as_deref()
+        .map(validate_development_gateway_container)
+        .transpose()?;
+    ensure!(
+        args.control_url.is_none() || runtime_admission_trust_bundle_file.is_some(),
+        "Control-managed Nodes require a Runtime Admission Trust Bundle"
+    );
+    let signed_message_admission = runtime_admission_trust_bundle_file.is_some();
+    let runtime_volume_driver = args
+        .runtime_volume_driver
+        .or_else(|| nonempty_environment("PRAXIS_RUNTIME_VOLUME_DRIVER"));
+    let runtime_volume_quota_option = args
+        .runtime_volume_quota_option
+        .or_else(|| nonempty_environment("PRAXIS_RUNTIME_VOLUME_QUOTA_OPTION"));
+    let runtime_volume_options = if args.runtime_volume_options.is_empty() {
+        match nonempty_environment("PRAXIS_RUNTIME_VOLUME_OPTIONS") {
             Some(value) => serde_json::from_str::<Vec<String>>(&value).context(
-                "DOMAINRY_WORKSPACE_VOLUME_OPTIONS must be a JSON array of key=value strings",
+                "PRAXIS_RUNTIME_VOLUME_OPTIONS must be a JSON array of key=value strings",
             )?,
             None => Vec::new(),
         }
     } else {
-        args.workspace_volume_options
+        args.runtime_volume_options
     };
-    let workspace_volume = docker::WorkspaceVolumeConfig::from_args(
-        workspace_volume_driver,
-        workspace_volume_quota_option,
-        workspace_volume_options,
+    let runtime_volume = docker::RuntimeVolumeConfig::from_args(
+        runtime_volume_driver,
+        runtime_volume_quota_option,
+        runtime_volume_options,
     )?;
-    let runtime_guard_file = args
-        .runtime_guard_file
-        .or_else(|| nonempty_environment("DOMAINRY_RUNTIME_GUARD_FILE").map(PathBuf::from))
-        .context("--runtime-guard-file or DOMAINRY_RUNTIME_GUARD_FILE is required")?;
-    let runtime_guard = Arc::new(guard::load(&runtime_guard_file)?);
-    let runtime_notification_file = args
-        .runtime_notification_file
-        .or_else(|| nonempty_environment("DOMAINRY_RUNTIME_NOTIFICATION_FILE").map(PathBuf::from))
-        .context("--runtime-notification-file or DOMAINRY_RUNTIME_NOTIFICATION_FILE is required")?;
-    let runtime_notification = Arc::new(notification::load(&runtime_notification_file)?);
-    let secret_token_file = args
-        .secret_token_file
-        .or_else(|| nonempty_environment("DOMAINRY_SECRET_TOKEN_FILE").map(PathBuf::from))
-        .context("--secret-token-file or DOMAINRY_SECRET_TOKEN_FILE is required")?;
-    let usage_token_file = args
-        .usage_token_file
-        .or_else(|| nonempty_environment("DOMAINRY_USAGE_TOKEN_FILE").map(PathBuf::from))
-        .context("--usage-token-file or DOMAINRY_USAGE_TOKEN_FILE is required")?;
-    let runtime_sources = Arc::new(source::RuntimeSources::new(
-        args.secret_endpoint,
-        secret_token_file,
-        args.usage_endpoint,
-        usage_token_file,
-        args.source_caller_id,
-    )?);
-    let relay_state = Arc::new(relay::RelayState::default());
+    let runtime_egress = docker::RuntimeEgressConfig::from_args(
+        &args.data_dir,
+        args.runtime_egress_broker_image
+            .context("--runtime-egress-broker-image is required")?,
+        args.runtime_egress_destinations,
+    )?;
     let store = Arc::new(state::NodeStore::open(args.data_dir.clone()).await?);
     let local_api_token = local_api_token(&args.data_dir)?;
     let signing_identity = Arc::new(identity::NodeSigningIdentity::load(&args.data_dir)?);
-    let node_id = store.node_id().await?;
+    let relay_manager = Arc::new(relay::RelayManager::default());
+    let node_id = store.resolve_node_id(args.node_id).await?;
     let driver = Arc::new(docker::DockerRuntimeDriver::new(
         store.clone(),
         node_id,
@@ -201,22 +199,33 @@ async fn main() -> Result<()> {
         args.runtime_advertise_host.clone(),
         runtime_control_advertise_host,
         args.data_dir.join("snapshots"),
-        workspace_volume.clone(),
-        runtime_sources,
-        runtime_guard,
-        runtime_notification,
+        runtime_volume.clone(),
+        runtime_egress,
+        runtime_admission_trust_bundle_file,
+        runtime_development_gateway_container,
     ));
     driver.preflight().await?;
     driver.reconcile().await?;
+    let egress_driver = driver.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            if let Err(error) = egress_driver.refresh_egress_policy().await {
+                tracing::error!(%error, "Runtime egress policy refresh failed");
+            }
+        }
+    });
     tokio::spawn(host_power::monitor(store.clone(), driver.clone()));
     if let Some(control_url) = args.control_url.clone() {
         let control_enrollment_key_file = args
             .control_enrollment_key_file
             .or_else(|| {
-                nonempty_environment("DOMAINRY_NODE_ENROLLMENT_KEY_FILE").map(PathBuf::from)
+                nonempty_environment("PRAXIS_NODE_ENROLLMENT_KEY_FILE").map(PathBuf::from)
             })
             .context(
-                "--control-enrollment-key-file or DOMAINRY_NODE_ENROLLMENT_KEY_FILE is required when --control-url is configured",
+                "--control-enrollment-key-file or PRAXIS_NODE_ENROLLMENT_KEY_FILE is required when --control-url is configured",
             )?;
         let enrollment_identity = Arc::new(identity::NodeEnrollmentIdentity::load(
             &control_enrollment_key_file,
@@ -229,19 +238,39 @@ async fn main() -> Result<()> {
             placement,
             signing_identity,
             enrollment_identity,
-            workspace_volume.clone(),
-            relay_state.clone(),
+            relay_manager,
+            runtime_volume.clone(),
+            signed_message_admission,
         ));
     }
     let app = api::router(
-        api::AppState::new(store, driver, args.data_dir, workspace_volume, relay_state),
+        api::AppState::new(
+            store,
+            driver,
+            args.data_dir,
+            runtime_volume,
+            signed_message_admission,
+        ),
         local_api_token,
     );
     let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), NODE_PORT);
     let listener = tokio::net::TcpListener::bind(address).await?;
-    tracing::info!(%address, "Domainry Code Node started");
+    tracing::info!(%address, "Praxis Node started");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn validate_development_gateway_container(value: &str) -> Result<String> {
+    let value = value.trim();
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|byte| { byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') }),
+        "--runtime-development-gateway-container must be an exact Docker container name"
+    );
+    Ok(value.to_string())
 }
 
 fn valid_advertise_host(value: &str) -> bool {
@@ -255,23 +284,59 @@ fn nonempty_environment(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-fn local_api_token(data_dir: &Path) -> Result<String> {
+fn admission_trust_bundle_file(args: &Args) -> Result<Option<PathBuf>> {
+    let path = args
+        .runtime_admission_trust_bundle_file
+        .clone()
+        .or_else(|| {
+            nonempty_environment("PRAXIS_RUNTIME_ADMISSION_TRUST_BUNDLE_FILE").map(PathBuf::from)
+        });
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    ensure!(
+        path.is_absolute(),
+        "Runtime Admission Trust Bundle path must be absolute"
+    );
+    let encoded = path.to_string_lossy();
+    ensure!(
+        !encoded.contains([',', '\r', '\n', '\0']),
+        "Runtime Admission Trust Bundle path contains unsupported characters"
+    );
+    let payload = secure_file::read_public_bytes(&path, "Runtime Admission Trust Bundle", 1 << 20)?;
+    let document: serde_json::Value =
+        serde_json::from_slice(&payload).context("Runtime Admission Trust Bundle must be JSON")?;
+    ensure!(
+        document.is_object(),
+        "Runtime Admission Trust Bundle must be a JSON object"
+    );
+    Ok(Some(path))
+}
+
+fn local_api_token(data_dir: &Path) -> Result<Zeroizing<String>> {
     let path = data_dir.join("node-api-token");
-    if path.exists() {
-        let token = std::fs::read_to_string(&path)?;
-        let token = token.trim().to_string();
-        ensure!(!token.is_empty(), "Node API token file is empty");
-        return Ok(token);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let token = secure_file::read_private_string(
+                &path,
+                "Node API token",
+                secure_file::MAX_CREDENTIAL_BYTES,
+            )?;
+            let normalized = token.trim();
+            ensure!(!normalized.is_empty(), "Node API token file is empty");
+            Ok(Zeroizing::new(normalized.to_owned()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let token = Zeroizing::new(format!("node_token_{}", uuid::Uuid::now_v7()));
+            let serialized = Zeroizing::new(format!("{}\n", token.as_str()));
+            secure_file::write_private_new(
+                &path,
+                "Node API token",
+                serialized.as_bytes(),
+                secure_file::MAX_CREDENTIAL_BYTES,
+            )?;
+            Ok(token)
+        }
+        Err(error) => Err(error).context("inspect Node API token"),
     }
-    let token = format!("node_token_{}", uuid::Uuid::now_v7());
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    use std::io::Write;
-    writeln!(options.open(path)?, "{token}")?;
-    Ok(token)
 }

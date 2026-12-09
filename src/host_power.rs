@@ -1,7 +1,7 @@
 use crate::docker::RuntimeDriver;
 use crate::state::NodeStore;
 use anyhow::Result;
-use domainry_code_protocol::RuntimeStatus;
+use praxis_protocol::RuntimeStatus;
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(not(target_os = "windows"))]
@@ -78,7 +78,7 @@ fn inhibitor_command() -> Option<Command> {
         let mut command = Command::new("systemd-inhibit");
         command.args([
             "--what=sleep",
-            "--who=Domainry Code Node",
+            "--who=Praxis Node",
             "--why=An Agent Run is active",
             "--mode=block",
             "sleep",

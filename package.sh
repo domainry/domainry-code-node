@@ -12,17 +12,17 @@ test -f "$binary"
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 version=$(awk -F '"' '/^version = / { print $2; exit }' "$root/Cargo.toml")
-package_name=domainry-code-node-$version-$target-$architecture
+package_name=praxis-node-$version-$target-$architecture
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 
 mkdir -p "$temporary/$package_name/bin" "$output_directory"
 if [ "$target" = windows ]; then
-  cp "$binary" "$temporary/$package_name/bin/domainry-code-node.exe"
+  cp "$binary" "$temporary/$package_name/bin/praxis-node.exe"
   cp "$root/deploy/install.ps1" "$temporary/$package_name/install.ps1"
 else
-  cp "$binary" "$temporary/$package_name/bin/domainry-code-node"
-  chmod 0755 "$temporary/$package_name/bin/domainry-code-node"
+  cp "$binary" "$temporary/$package_name/bin/praxis-node"
+  chmod 0755 "$temporary/$package_name/bin/praxis-node"
   cp "$root/deploy/install.sh" "$temporary/$package_name/install.sh"
   chmod 0755 "$temporary/$package_name/install.sh"
 fi

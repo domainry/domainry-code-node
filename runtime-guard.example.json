@@ -1,5 +1,0 @@
-{
-  "endpoint": "http://host.docker.internal:31930",
-  "serviceTokenFile": "guard-service-token",
-  "conversationContextPublicKeyFile": "runtime-conversation-public-key"
-}

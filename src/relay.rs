@@ -1,73 +1,39 @@
 use crate::docker::RuntimeDriver;
+use crate::identity::NodeSigningIdentity;
+use crate::state::NodeStore;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
-use domainry_code_protocol::{
-    NodeId, RelayAccess, RelayTunnelMessage, RuntimeAccess, RuntimeId, UnixMillis,
-};
 use futures_util::{SinkExt, StreamExt};
-use rand_core::{OsRng, RngCore};
-use serde::{Deserialize, Serialize};
+use praxis_protocol::{
+    ConnectRelayCommand, DisconnectRelayCommand, RelayRouteScope, RelayTunnelMessage,
+    RuntimeAccess, RuntimeId, RuntimeStatus,
+};
+use reqwest::redirect::Policy;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use zeroize::Zeroizing;
 
-const RELAY_KEY_CONTEXT: &[u8] = b"domainry-relay-v1\0";
+const KEY_CONTEXT: &[u8] = b"praxis-relay-http-v1\0";
 const CLIENT_HTTP_DIRECTION: &str = "client-http";
 const NODE_HTTP_START_DIRECTION: &str = "node-http-start";
 const NODE_HTTP_CHUNK_DIRECTION: &str = "node-http-chunk";
+const MAX_TUNNEL_MESSAGE_BYTES: usize = 6 << 20;
+const MAX_HTTP_BODY_BYTES: usize = 4 << 20;
+const MAX_HTTP_PATH_BYTES: usize = 4096;
+const MAX_RESPONSE_CHUNK_BYTES: usize = 256 << 10;
+const MAX_ACTIVE_REQUESTS: usize = 32;
 
-#[derive(Clone)]
-struct AccessCandidate {
-    access: RuntimeAccess,
-}
-
-#[derive(Default)]
-pub struct RelayState {
-    connected: AtomicBool,
-    access: RwLock<HashMap<RuntimeId, Vec<AccessCandidate>>>,
-}
-
-impl RelayState {
-    pub fn connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
-    }
-
-    pub async fn record_access(&self, runtime_id: RuntimeId, access: RuntimeAccess) {
-        let now = now().0;
-        let mut entries = self.access.write().await;
-        let candidates = entries.entry(runtime_id).or_default();
-        candidates.retain(|candidate| candidate.access.expires_at.0 > now);
-        if candidates
-            .iter()
-            .all(|candidate| candidate.access.token != access.token)
-        {
-            candidates.push(AccessCandidate { access });
-        }
-    }
-
-    async fn candidates(&self, runtime_id: &RuntimeId) -> Vec<AccessCandidate> {
-        let now = now().0;
-        self.access
-            .read()
-            .await
-            .get(runtime_id)
-            .into_iter()
-            .flatten()
-            .filter(|candidate| candidate.access.expires_at.0 > now)
-            .cloned()
-            .collect()
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HttpEnvelope {
     method: String,
     path: String,
@@ -75,103 +41,281 @@ struct HttpEnvelope {
     body: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct HttpResponseHead {
     status: u16,
     content_type: Option<String>,
 }
 
-pub async fn supervise(
-    mut access_updates: tokio::sync::watch::Receiver<Option<RelayAccess>>,
-    node_id: NodeId,
-    state: Arc<RelayState>,
-    driver: Arc<dyn RuntimeDriver>,
-) {
-    loop {
-        let access = loop {
-            if let Some(access) = access_updates.borrow().clone() {
-                break access;
-            }
-            if access_updates.changed().await.is_err() {
-                return;
-            }
-        };
-        if let Err(error) = connect(&access, &node_id, state.clone(), driver.clone()).await {
-            tracing::warn!(%error, "Encrypted Relay tunnel disconnected");
+#[derive(Default)]
+struct AccessRegistry {
+    values: RwLock<HashMap<RuntimeId, Vec<RuntimeAccess>>>,
+}
+
+impl AccessRegistry {
+    async fn record(&self, runtime_id: RuntimeId, access: RuntimeAccess) {
+        let now = unix_millis();
+        let mut values = self.values.write().await;
+        let entries = values.entry(runtime_id).or_default();
+        entries.retain(|candidate| candidate.expires_at.0 > now);
+        if entries
+            .iter()
+            .all(|candidate| candidate.token != access.token)
+        {
+            entries.push(access);
         }
-        state.connected.store(false, Ordering::Relaxed);
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        entries.sort_by_key(|candidate| candidate.expires_at.0);
+        if entries.len() > 8 {
+            entries.drain(..entries.len() - 8);
+        }
+    }
+
+    async fn candidates(&self, runtime_id: &RuntimeId) -> Vec<RuntimeAccess> {
+        let now = unix_millis();
+        self.values
+            .read()
+            .await
+            .get(runtime_id)
+            .into_iter()
+            .flatten()
+            .filter(|candidate| candidate.expires_at.0 > now)
+            .cloned()
+            .collect()
     }
 }
 
-async fn connect(
-    access: &RelayAccess,
-    node_id: &NodeId,
-    state: Arc<RelayState>,
-    driver: Arc<dyn RuntimeDriver>,
-) -> Result<()> {
-    let endpoint =
-        websocket_endpoint(&access.endpoint, &format!("/v1/nodes/{}/tunnel", node_id.0))?;
-    let mut request = endpoint.into_client_request()?;
-    let authorization = HeaderValue::from_str(&format!("Bearer {}", access.ticket))
-        .context("Relay ticket is not a valid HTTP header value")?;
-    request
-        .headers_mut()
-        .insert(header::AUTHORIZATION, authorization);
-    let (socket, _) = tokio_tungstenite::connect_async(request).await?;
-    state.connected.store(true, Ordering::Relaxed);
-    tunnel(socket, state, driver).await
+#[derive(Default)]
+pub struct RelayManager {
+    access: Arc<AccessRegistry>,
+    tunnels: Mutex<HashMap<String, JoinHandle<()>>>,
 }
 
-async fn tunnel<S>(
+impl RelayManager {
+    pub async fn record_access(&self, runtime_id: RuntimeId, access: RuntimeAccess) {
+        self.access.record(runtime_id, access).await;
+    }
+
+    pub async fn connect(
+        &self,
+        command: ConnectRelayCommand,
+        store: Arc<NodeStore>,
+        driver: Arc<dyn RuntimeDriver>,
+        identity: Arc<NodeSigningIdentity>,
+    ) -> Result<()> {
+        validate_scope(&command.access.scope)?;
+        let node_id = store.node_id().await?;
+        ensure!(
+            command.access.scope.node_id == node_id,
+            "Relay command targets another Node"
+        );
+        let stored = store
+            .runtime(&command.access.scope.runtime_id)
+            .await?
+            .context("Relay command Runtime does not exist")?;
+        ensure!(
+            stored.runtime.status == RuntimeStatus::Ready
+                && stored.runtime.node_id == node_id
+                && stored.runtime.runtime_id == command.access.scope.runtime_id,
+            "Relay command Runtime is not ready on this Node"
+        );
+        let expires_at = command.access.expires_at.0;
+        let now = unix_millis();
+        ensure!(
+            expires_at > now && expires_at <= now.saturating_add(120_000),
+            "Relay command lifetime is invalid"
+        );
+        let (endpoint, proof_target) =
+            validate_tunnel_endpoint(&command.access.endpoint, &command.access.scope)?;
+        let connection_ticket = Zeroizing::new(command.access.connection_ticket);
+        validate_connection_ticket(&connection_ticket)?;
+        let route_id = command.access.scope.route_id.clone();
+        {
+            let mut tunnels = self.tunnels.lock().await;
+            if tunnels
+                .get(&route_id)
+                .is_some_and(|handle| !handle.is_finished())
+            {
+                return Ok(());
+            }
+            tunnels.remove(&route_id);
+        }
+        let access = self.access.clone();
+        let scope = command.access.scope;
+        let handle = tokio::spawn(async move {
+            if let Err(error) = run_tunnel(
+                endpoint,
+                proof_target,
+                connection_ticket,
+                expires_at,
+                scope,
+                access,
+                driver,
+                identity,
+            )
+            .await
+            {
+                tracing::warn!(%error, "Relay tunnel stopped");
+            }
+        });
+        let mut tunnels = self.tunnels.lock().await;
+        tunnels.insert(route_id, handle);
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, command: DisconnectRelayCommand) -> Result<()> {
+        validate_scope(&command.scope)?;
+        ensure!(
+            !command.reason.is_empty()
+                && command.reason.len() <= 128
+                && !command.reason.bytes().any(|byte| byte.is_ascii_control()),
+            "Relay disconnect reason is invalid"
+        );
+        if let Some(handle) = self.tunnels.lock().await.remove(&command.scope.route_id) {
+            handle.abort();
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tunnel(
+    endpoint: String,
+    proof_target: String,
+    connection_ticket: Zeroizing<String>,
+    expires_at: i64,
+    scope: RelayRouteScope,
+    access: Arc<AccessRegistry>,
+    driver: Arc<dyn RuntimeDriver>,
+    identity: Arc<NodeSigningIdentity>,
+) -> Result<()> {
+    let lifetime = expires_at.saturating_sub(unix_millis());
+    ensure!(lifetime > 0, "Relay command expired before connection");
+    tokio::time::timeout(
+        std::time::Duration::from_millis(lifetime as u64),
+        connect_and_serve(
+            endpoint,
+            proof_target,
+            &connection_ticket,
+            scope,
+            access,
+            driver,
+            identity,
+        ),
+    )
+    .await
+    .context("Relay tunnel credential expired")??;
+    Ok(())
+}
+
+async fn connect_and_serve(
+    endpoint: String,
+    proof_target: String,
+    connection_ticket: &str,
+    scope: RelayRouteScope,
+    access: Arc<AccessRegistry>,
+    driver: Arc<dyn RuntimeDriver>,
+    identity: Arc<NodeSigningIdentity>,
+) -> Result<()> {
+    let mut request = endpoint.into_client_request()?;
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {connection_ticket}"))
+            .context("Connection Ticket cannot be encoded as an HTTP header")?,
+    );
+    request.headers_mut().insert(
+        "dpop",
+        HeaderValue::from_str(&identity.connection_proof(
+            connection_ticket,
+            "GET",
+            &proof_target,
+            unix_seconds(),
+        )?)
+        .context("Connection proof cannot be encoded as an HTTP header")?,
+    );
+    let config = WebSocketConfig::default()
+        .read_buffer_size(32 << 10)
+        .write_buffer_size(32 << 10)
+        .max_write_buffer_size(8 << 20)
+        .max_message_size(Some(MAX_TUNNEL_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_TUNNEL_MESSAGE_BYTES));
+    let (socket, _) = tokio_tungstenite::connect_async_with_config(request, Some(config), true)
+        .await
+        .context("connect Relay tunnel")?;
+    serve(socket, scope, access, driver).await
+}
+
+async fn serve<S>(
     socket: tokio_tungstenite::WebSocketStream<S>,
-    state: Arc<RelayState>,
+    scope: RelayRouteScope,
+    access: Arc<AccessRegistry>,
     driver: Arc<dyn RuntimeDriver>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sink, mut stream) = socket.split();
-    let (outgoing, mut outbound) = mpsc::unbounded_channel::<RelayTunnelMessage>();
+    let (outgoing, mut outbound) = mpsc::channel::<RelayTunnelMessage>(128);
     let writer = tokio::spawn(async move {
         while let Some(message) = outbound.recv().await {
             let text = serde_json::to_string(&message)?;
+            ensure!(
+                text.len() <= MAX_TUNNEL_MESSAGE_BYTES,
+                "Relay response frame is too large"
+            );
             sink.send(Message::Text(text.into())).await?;
         }
         Result::<()>::Ok(())
     });
-    let http_requests = Arc::new(Mutex::new(HashMap::<String, oneshot::Sender<()>>::new()));
+    let requests = Arc::new(Mutex::new(HashMap::<String, oneshot::Sender<()>>::new()));
+    let request_slots = Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS));
     while let Some(message) = stream.next().await {
         let message = message?;
         let Message::Text(text) = message else {
             if message.is_close() {
                 break;
             }
-            continue;
+            if message.is_ping() || message.is_pong() {
+                continue;
+            }
+            bail!("Relay sent a non-text data frame")
         };
+        ensure!(
+            text.len() <= MAX_TUNNEL_MESSAGE_BYTES,
+            "Relay request frame is too large"
+        );
         match serde_json::from_str::<RelayTunnelMessage>(&text)? {
             RelayTunnelMessage::HttpRequest {
                 request_id,
                 runtime_id,
                 payload,
             } => {
+                ensure!(
+                    runtime_id == scope.runtime_id && valid_request_id(&request_id),
+                    "Relay request scope is invalid"
+                );
+                let permit = request_slots
+                    .clone()
+                    .try_acquire_owned()
+                    .context("Relay request concurrency limit reached")?;
                 let (cancel_sender, cancel_receiver) = oneshot::channel();
-                if let Some(previous) = http_requests
-                    .lock()
-                    .await
-                    .insert(request_id.clone(), cancel_sender)
                 {
-                    let _ = previous.send(());
+                    let mut active = requests.lock().await;
+                    ensure!(
+                        !active.contains_key(&request_id),
+                        "Relay request ID is already active"
+                    );
+                    active.insert(request_id.clone(), cancel_sender);
                 }
-                let state = state.clone();
+                let access = access.clone();
                 let driver = driver.clone();
                 let outgoing = outgoing.clone();
-                let http_requests = http_requests.clone();
+                let requests = requests.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = proxy_http(
-                        &state,
-                        &driver,
+                    let _permit = permit;
+                    if proxy_http(
+                        access,
+                        driver,
                         &runtime_id,
                         &request_id,
                         &payload,
@@ -179,18 +323,20 @@ where
                         cancel_receiver,
                     )
                     .await
+                    .is_err()
                     {
-                        tracing::warn!(%error, %request_id, "Relay HTTP request failed");
-                        let _ = outgoing.send(RelayTunnelMessage::HttpResponseError {
-                            request_id: request_id.clone(),
-                            reason: "Node could not proxy the Runtime response".to_string(),
-                        });
+                        let _ = outgoing
+                            .send(RelayTunnelMessage::HttpResponseError {
+                                request_id: request_id.clone(),
+                                reason: "runtime_request_failed".to_owned(),
+                            })
+                            .await;
                     }
-                    http_requests.lock().await.remove(&request_id);
+                    requests.lock().await.remove(&request_id);
                 });
             }
             RelayTunnelMessage::HttpCancel { request_id } => {
-                if let Some(cancel) = http_requests.lock().await.remove(&request_id) {
+                if let Some(cancel) = requests.lock().await.remove(&request_id) {
                     let _ = cancel.send(());
                 }
             }
@@ -198,38 +344,45 @@ where
             | RelayTunnelMessage::HttpResponseChunk { .. }
             | RelayTunnelMessage::HttpResponseEnd { .. }
             | RelayTunnelMessage::HttpResponseError { .. } => {
-                bail!("Relay sent an invalid HTTP response message to Node")
+                bail!("Relay sent a response message to Node")
             }
         }
     }
-    for (_, cancel) in http_requests.lock().await.drain() {
+    for (_, cancel) in requests.lock().await.drain() {
         let _ = cancel.send(());
     }
     drop(outgoing);
-    writer.abort();
-    Ok(())
+    match writer.await {
+        Ok(result) => result,
+        Err(error) => Err(error.into()),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn proxy_http(
-    state: &RelayState,
-    driver: &Arc<dyn RuntimeDriver>,
+    access: Arc<AccessRegistry>,
+    driver: Arc<dyn RuntimeDriver>,
     runtime_id: &RuntimeId,
     request_id: &str,
-    sealed: &str,
-    outgoing: &mpsc::UnboundedSender<RelayTunnelMessage>,
+    payload: &str,
+    outgoing: &mpsc::Sender<RelayTunnelMessage>,
     mut cancel: oneshot::Receiver<()>,
 ) -> Result<()> {
+    let sealed = base64::engine::general_purpose::STANDARD
+        .decode(payload)
+        .context("Relay request payload is not base64")?;
+    ensure!(
+        sealed.len() <= MAX_HTTP_BODY_BYTES + 4096,
+        "Relay request payload is too large"
+    );
     let (candidate, plaintext) = open_with_candidates(
-        state.candidates(runtime_id).await,
+        access.candidates(runtime_id).await,
         CLIENT_HTTP_DIRECTION,
         0,
-        sealed,
+        &sealed,
     )?;
     let request: HttpEnvelope = serde_json::from_slice(&plaintext)?;
-    ensure!(
-        request.path.starts_with("/domainry/v1/") && !request.path.starts_with("//"),
-        "Relay request path is outside the Runtime API"
-    );
+    validate_http_envelope(&request)?;
     let method = reqwest::Method::from_bytes(request.method.as_bytes())?;
     ensure!(
         matches!(
@@ -239,113 +392,217 @@ async fn proxy_http(
                 | reqwest::Method::PUT
                 | reqwest::Method::DELETE
         ),
-        "Relay request method is not allowed"
+        "Relay HTTP method is not allowed"
     );
     let endpoint = driver.control_endpoint(runtime_id).await?;
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(5))
+        .redirect(Policy::none())
         .build()?;
     let mut outbound = client
         .request(
             method,
             format!("{}{}", endpoint.trim_end_matches('/'), request.path),
         )
-        .header("X-Secret-Key", &candidate.access.token);
+        .header("X-Secret-Key", &candidate.token);
     if let Some(content_type) = request.content_type {
         outbound = outbound.header(reqwest::header::CONTENT_TYPE, content_type);
     }
     if let Some(body) = request.body {
-        outbound = outbound.body(base64::engine::general_purpose::STANDARD.decode(body)?);
+        let decoded = base64::engine::general_purpose::STANDARD.decode(body)?;
+        ensure!(
+            decoded.len() <= MAX_HTTP_BODY_BYTES,
+            "Relay HTTP body is too large"
+        );
+        outbound = outbound.body(decoded);
     }
-    let mut response = outbound.send().await?;
+    let mut response = tokio::select! {
+        _ = &mut cancel => return Ok(()),
+        response = outbound.send() => response?,
+    };
     let status = response.status().as_u16();
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let payload = serde_json::to_vec(&HttpResponseHead {
+        .filter(|value| value.len() <= 256 && !value.bytes().any(|byte| byte.is_ascii_control()))
+        .map(str::to_owned);
+    let head = serde_json::to_vec(&HttpResponseHead {
         status,
         content_type,
     })?;
-    outgoing.send(RelayTunnelMessage::HttpResponseStart {
-        request_id: request_id.to_string(),
-        payload: seal(
-            &candidate.access.token,
-            NODE_HTTP_START_DIRECTION,
-            0,
-            &payload,
-        )?,
-    })?;
-
+    outgoing
+        .send(RelayTunnelMessage::HttpResponseStart {
+            request_id: request_id.to_owned(),
+            payload: seal(&candidate.token, NODE_HTTP_START_DIRECTION, 0, &head)?,
+        })
+        .await?;
     let mut sequence = 0_u64;
     loop {
         let chunk = tokio::select! {
             _ = &mut cancel => {
-                outgoing.send(RelayTunnelMessage::HttpResponseEnd {
-                    request_id: request_id.to_string(),
-                })?;
+                outgoing.send(RelayTunnelMessage::HttpResponseEnd { request_id: request_id.to_owned() }).await?;
                 return Ok(());
             }
             chunk = response.chunk() => chunk?,
         };
         let Some(chunk) = chunk else {
-            outgoing.send(RelayTunnelMessage::HttpResponseEnd {
-                request_id: request_id.to_string(),
-            })?;
+            outgoing
+                .send(RelayTunnelMessage::HttpResponseEnd {
+                    request_id: request_id.to_owned(),
+                })
+                .await?;
             return Ok(());
         };
-        let payload = seal(
-            &candidate.access.token,
-            NODE_HTTP_CHUNK_DIRECTION,
-            sequence,
-            &chunk,
-        )?;
-        outgoing.send(RelayTunnelMessage::HttpResponseChunk {
-            request_id: request_id.to_string(),
-            sequence,
-            payload,
-        })?;
-        sequence = sequence.saturating_add(1);
+        for part in chunk.chunks(MAX_RESPONSE_CHUNK_BYTES) {
+            outgoing
+                .send(RelayTunnelMessage::HttpResponseChunk {
+                    request_id: request_id.to_owned(),
+                    sequence,
+                    payload: seal(&candidate.token, NODE_HTTP_CHUNK_DIRECTION, sequence, part)?,
+                })
+                .await?;
+            sequence = sequence
+                .checked_add(1)
+                .context("Relay response sequence exhausted")?;
+        }
     }
 }
 
+fn validate_scope(scope: &RelayRouteScope) -> Result<()> {
+    ensure!(
+        valid_identifier(&scope.tenant_id)
+            && valid_identifier(&scope.user_id)
+            && valid_identifier(&scope.runtime_id.0)
+            && valid_identifier(&scope.node_id.0)
+            && valid_identifier(&scope.route_id)
+            && valid_identifier(&scope.authorization_revision),
+        "Relay route scope is invalid"
+    );
+    Ok(())
+}
+
+fn validate_tunnel_endpoint(endpoint: &str, scope: &RelayRouteScope) -> Result<(String, String)> {
+    ensure!(
+        endpoint.len() <= 4096 && endpoint == endpoint.trim(),
+        "Relay endpoint is invalid"
+    );
+    let parsed = url::Url::parse(endpoint)?;
+    ensure!(
+        parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && parsed.host_str().is_some(),
+        "Relay endpoint is invalid"
+    );
+    let expected_path = format!(
+        "/v1/nodes/{}/runtimes/{}/routes/{}/tunnel",
+        scope.node_id.0, scope.runtime_id.0, scope.route_id
+    );
+    ensure!(
+        parsed.path() == expected_path,
+        "Relay endpoint scope is invalid"
+    );
+    let mut proof_target = parsed.clone();
+    match parsed.scheme() {
+        "wss" => proof_target
+            .set_scheme("https")
+            .map_err(|_| anyhow::anyhow!("Relay endpoint scheme is invalid"))?,
+        "ws" if is_loopback_host(parsed.host_str().unwrap_or_default()) => proof_target
+            .set_scheme("http")
+            .map_err(|_| anyhow::anyhow!("Relay endpoint scheme is invalid"))?,
+        _ => bail!("Relay endpoint must use WSS"),
+    }
+    Ok((parsed.to_string(), proof_target.to_string()))
+}
+
+fn validate_connection_ticket(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty()
+            && value.len() <= 16 * 1024
+            && value == value.trim()
+            && !value.bytes().any(|byte| byte.is_ascii_whitespace()),
+        "Relay Connection Ticket is invalid"
+    );
+    Ok(())
+}
+
+fn validate_http_envelope(request: &HttpEnvelope) -> Result<()> {
+    ensure!(
+        request.path.len() <= MAX_HTTP_PATH_BYTES
+            && request.path.starts_with("/praxis/v1/")
+            && !request.path.starts_with("//")
+            && !request.path.contains('\\')
+            && !request.path.contains('\r')
+            && !request.path.contains('\n')
+            && !request.path.contains('\0')
+            && !request.path.contains('#'),
+        "Relay request path is invalid"
+    );
+    let normalized = request.path.to_ascii_lowercase();
+    let path_only = request.path.split('?').next().unwrap_or_default();
+    ensure!(
+        !normalized.contains("%2e")
+            && !normalized.contains("%2f")
+            && !normalized.contains("%5c")
+            && !path_only
+                .split('/')
+                .any(|segment| matches!(segment, "." | "..")),
+        "Relay request path encoding is invalid"
+    );
+    if let Some(content_type) = &request.content_type {
+        ensure!(
+            !content_type.is_empty()
+                && content_type.len() <= 256
+                && !content_type.bytes().any(|byte| byte.is_ascii_control()),
+            "Relay request content type is invalid"
+        );
+    }
+    if let Some(body) = &request.body {
+        ensure!(
+            body.len() <= (MAX_HTTP_BODY_BYTES * 4 / 3) + 4,
+            "Relay request body is too large"
+        );
+    }
+    Ok(())
+}
+
 fn open_with_candidates(
-    candidates: Vec<AccessCandidate>,
+    candidates: Vec<RuntimeAccess>,
     direction: &str,
     sequence: u64,
-    value: &str,
-) -> Result<(AccessCandidate, Vec<u8>)> {
+    sealed: &[u8],
+) -> Result<(RuntimeAccess, Vec<u8>)> {
     for candidate in candidates {
-        if let Ok(plaintext) = open(&candidate.access.token, direction, sequence, value) {
+        if let Ok(plaintext) = open(&candidate.token, direction, sequence, sealed) {
             return Ok((candidate, plaintext));
         }
     }
-    bail!("Relay payload does not match any active Runtime access ticket")
+    bail!("Relay payload does not match an active Runtime access token")
 }
 
 fn seal(token: &str, direction: &str, sequence: u64, plaintext: &[u8]) -> Result<String> {
     let cipher = cipher(token)?;
-    let mut nonce = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    let mut nonce = Zeroizing::new([0_u8; 12]);
+    getrandom::fill(&mut nonce[..]).context("secure randomness unavailable")?;
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            Nonce::from_slice(&nonce[..]),
             Payload {
                 msg: plaintext,
                 aad: &additional_data(direction, sequence),
             },
         )
-        .map_err(|_| anyhow::anyhow!("Relay encryption failed"))?;
+        .map_err(|_| anyhow::anyhow!("Relay response encryption failed"))?;
     let mut output = Vec::with_capacity(20 + ciphertext.len());
     output.extend_from_slice(&sequence.to_be_bytes());
-    output.extend_from_slice(&nonce);
+    output.extend_from_slice(&nonce[..]);
     output.extend_from_slice(&ciphertext);
     Ok(base64::engine::general_purpose::STANDARD.encode(output))
 }
 
-fn open(token: &str, direction: &str, sequence: u64, value: &str) -> Result<Vec<u8>> {
-    let sealed = base64::engine::general_purpose::STANDARD.decode(value)?;
+fn open(token: &str, direction: &str, sequence: u64, sealed: &[u8]) -> Result<Vec<u8>> {
     ensure!(sealed.len() >= 36, "Relay payload is truncated");
     ensure!(
         sealed[..8] == sequence.to_be_bytes(),
@@ -363,33 +620,86 @@ fn open(token: &str, direction: &str, sequence: u64, value: &str) -> Result<Vec<
 }
 
 fn cipher(token: &str) -> Result<Aes256Gcm> {
-    let mut digest = Sha256::new();
-    digest.update(RELAY_KEY_CONTEXT);
-    digest.update(token.as_bytes());
-    Aes256Gcm::new_from_slice(&digest.finalize())
-        .map_err(|_| anyhow::anyhow!("Relay key derivation failed"))
+    validate_connection_ticket(token)?;
+    let mut hasher = Sha256::new();
+    hasher.update(KEY_CONTEXT);
+    hasher.update(token.as_bytes());
+    let mut digest = hasher.finalize();
+    let mut key = Zeroizing::new([0_u8; 32]);
+    key.copy_from_slice(&digest);
+    digest.fill(0);
+    Aes256Gcm::new_from_slice(&key[..]).context("initialize Relay cipher")
 }
 
 fn additional_data(direction: &str, sequence: u64) -> Vec<u8> {
-    format!("domainry-relay-v1:{direction}:{sequence}").into_bytes()
+    format!("praxis-relay-http-v1:{direction}:{sequence}").into_bytes()
 }
 
-fn websocket_endpoint(base: &str, path: &str) -> Result<String> {
-    let base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        bail!("Relay endpoint must use http or https")
-    };
-    Ok(format!("{}{}", base.trim_end_matches('/'), path))
+fn valid_request_id(value: &str) -> bool {
+    valid_identifier(value) && value.len() <= 128
 }
 
-fn now() -> UnixMillis {
-    UnixMillis(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64,
-    )
+fn valid_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
+fn is_loopback_host(value: &str) -> bool {
+    matches!(value, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn unix_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_ciphertext_is_direction_and_sequence_bound() {
+        let token = "v1.1800000000000.signature";
+        let sealed = base64::engine::general_purpose::STANDARD
+            .decode(seal(token, CLIENT_HTTP_DIRECTION, 0, b"secret").unwrap())
+            .unwrap();
+        assert_eq!(
+            open(token, CLIENT_HTTP_DIRECTION, 0, &sealed).unwrap(),
+            b"secret"
+        );
+        assert!(open(token, NODE_HTTP_START_DIRECTION, 0, &sealed).is_err());
+        assert!(open(token, CLIENT_HTTP_DIRECTION, 1, &sealed).is_err());
+        assert!(!String::from_utf8_lossy(&sealed).contains("secret"));
+    }
+
+    #[test]
+    fn relay_path_rejects_traversal_and_non_runtime_routes() {
+        for path in [
+            "/praxis/v1/../admin",
+            "/praxis/v1/%2e%2e/admin",
+            "//attacker.example/praxis/v1/files",
+            "/internal/secrets",
+        ] {
+            let request = HttpEnvelope {
+                method: "GET".into(),
+                path: path.into(),
+                content_type: None,
+                body: None,
+            };
+            assert!(validate_http_envelope(&request).is_err(), "accepted {path}");
+        }
+    }
 }

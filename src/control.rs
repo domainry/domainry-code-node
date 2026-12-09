@@ -1,8 +1,9 @@
 use crate::capabilities;
-use crate::docker::{RuntimeDriver, WorkspaceVolumeConfig};
+use crate::docker::{RuntimeDriver, RuntimeVolumeConfig};
 use crate::identity::{NodeEnrollmentIdentity, NodeSigningIdentity};
+use crate::relay::RelayManager;
 use crate::state::NodeStore;
-use domainry_code_protocol::{
+use praxis_protocol::{
     NodeAuthentication, NodeCommand, NodeEnrollmentAuthentication, NodeHeartbeatRequest,
     NodeHeartbeatResponse, NodePlacement, NodeStatus, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     PROTOCOL_PATCH, ProtocolVersion, RegisterNodeRequest, RegisterNodeResponse,
@@ -23,8 +24,9 @@ pub async fn run(
     placement: NodePlacement,
     identity: Arc<NodeSigningIdentity>,
     enrollment: Arc<NodeEnrollmentIdentity>,
-    workspace_volume: Option<WorkspaceVolumeConfig>,
-    relay_state: Arc<crate::relay::RelayState>,
+    relay: Arc<RelayManager>,
+    runtime_volume: Option<RuntimeVolumeConfig>,
+    signed_message_admission: bool,
 ) {
     let client = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
@@ -38,20 +40,6 @@ pub async fn run(
         }
     };
     let base = control_url.trim_end_matches('/').to_string();
-    let node_id = match store.node_id().await {
-        Ok(node_id) => node_id,
-        Err(error) => {
-            tracing::error!(%error, "Failed to load Node identity for Relay");
-            return;
-        }
-    };
-    let (relay_access, relay_updates) = tokio::sync::watch::channel(None);
-    tokio::spawn(crate::relay::supervise(
-        relay_updates,
-        node_id,
-        relay_state.clone(),
-        driver.clone(),
-    ));
     loop {
         match register(
             &client,
@@ -61,13 +49,12 @@ pub async fn run(
             placement.clone(),
             &identity,
             &enrollment,
-            workspace_volume.as_ref(),
-            relay_state.connected(),
+            runtime_volume.as_ref(),
+            signed_message_admission,
         )
         .await
         {
             Ok(response) => {
-                let _ = relay_access.send(response.relay.clone());
                 heartbeat_loop(
                     &client,
                     &base,
@@ -76,9 +63,9 @@ pub async fn run(
                     &data_dir,
                     response.heartbeat_interval_seconds,
                     &identity,
-                    workspace_volume.as_ref(),
-                    &relay_state,
-                    &relay_access,
+                    &relay,
+                    runtime_volume.as_ref(),
+                    signed_message_admission,
                 )
                 .await;
             }
@@ -97,8 +84,8 @@ async fn register(
     placement: NodePlacement,
     identity: &NodeSigningIdentity,
     enrollment: &NodeEnrollmentIdentity,
-    workspace_volume: Option<&WorkspaceVolumeConfig>,
-    relay_connected: bool,
+    runtime_volume: Option<&RuntimeVolumeConfig>,
+    signed_message_admission: bool,
 ) -> anyhow::Result<RegisterNodeResponse> {
     let node_id = store.node_id().await?;
     let mut request = RegisterNodeRequest {
@@ -106,7 +93,7 @@ async fn register(
         display_name: std::env::var("HOSTNAME").unwrap_or_else(|_| node_id.0.clone()),
         public_key: identity.public_key(),
         placement,
-        capabilities: capabilities::collect(data_dir, workspace_volume, relay_connected),
+        capabilities: capabilities::collect(data_dir, runtime_volume, signed_message_admission),
         protocol_version: ProtocolVersion {
             major: PROTOCOL_MAJOR,
             minor: PROTOCOL_MINOR,
@@ -131,14 +118,14 @@ async fn register(
 async fn heartbeat_loop(
     client: &reqwest::Client,
     base: &str,
-    store: &NodeStore,
+    store: &Arc<NodeStore>,
     driver: &Arc<dyn RuntimeDriver>,
     data_dir: &std::path::Path,
     interval_seconds: u32,
-    identity: &NodeSigningIdentity,
-    workspace_volume: Option<&WorkspaceVolumeConfig>,
-    relay_state: &Arc<crate::relay::RelayState>,
-    relay_access: &tokio::sync::watch::Sender<Option<domainry_code_protocol::RelayAccess>>,
+    identity: &Arc<NodeSigningIdentity>,
+    relay: &Arc<RelayManager>,
+    runtime_volume: Option<&RuntimeVolumeConfig>,
+    signed_message_admission: bool,
 ) {
     let mut sequence = 1_u64;
     loop {
@@ -152,7 +139,7 @@ async fn heartbeat_loop(
         };
         let status = if runtimes
             .iter()
-            .any(|runtime| runtime.runtime.status == domainry_code_protocol::RuntimeStatus::Ready)
+            .any(|runtime| runtime.runtime.status == praxis_protocol::RuntimeStatus::Ready)
         {
             NodeStatus::Busy
         } else {
@@ -167,8 +154,8 @@ async fn heartbeat_loop(
             } else {
                 None
             };
-            if let Some(access) = &access {
-                relay_state
+            if let Some(access) = access.as_ref() {
+                relay
                     .record_access(stored.runtime.runtime_id.clone(), access.clone())
                     .await;
             }
@@ -207,12 +194,28 @@ async fn heartbeat_loop(
             } else {
                 None
             };
+            let principal_access = if ready {
+                match driver.principal_access(&stored.runtime.runtime_id).await {
+                    Ok(access) => Some(access),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            runtime_id = %stored.runtime.runtime_id.0,
+                            "Failed to inspect Runtime Principal"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             observed_runtimes.push(RuntimeObservation {
                 runtime: stored.runtime.clone(),
                 endpoint: stored.endpoint.clone(),
                 control_endpoint,
                 access,
                 control_access,
+                principal_access,
                 active_runs,
                 safe_checkpoint: stored.last_checkpoint.clone(),
             });
@@ -238,11 +241,7 @@ async fn heartbeat_loop(
             },
             sequence,
             status,
-            capabilities: capabilities::collect(
-                data_dir,
-                workspace_volume,
-                relay_state.connected(),
-            ),
+            capabilities: capabilities::collect(data_dir, runtime_volume, signed_message_admission),
             active_leases: runtimes
                 .iter()
                 .map(|runtime| runtime.runtime.lease.clone())
@@ -270,19 +269,12 @@ async fn heartbeat_loop(
         .await
         {
             Ok(response) => {
-                let _ = relay_access.send(response.relay.clone());
-                let mut completed = true;
+                sequence = sequence.saturating_add(1);
                 for command in response.commands {
-                    completed &= execute_command(store, driver, command).await;
+                    let _ = execute_command(store, driver, identity, relay, command).await;
                 }
-                if completed {
-                    if let Err(error) = store.cleanup_deleted_runtimes().await {
-                        tracing::error!(%error, "Failed to clean deleted Runtime records");
-                        completed = false;
-                    }
-                }
-                if completed {
-                    sequence = sequence.saturating_add(1);
+                if let Err(error) = store.cleanup_deleted_runtimes().await {
+                    tracing::error!(%error, "Failed to clean deleted Runtime records");
                 }
             }
             Err(error) => {
@@ -295,12 +287,18 @@ async fn heartbeat_loop(
 }
 
 async fn execute_command(
-    store: &NodeStore,
+    store: &Arc<NodeStore>,
     driver: &Arc<dyn RuntimeDriver>,
+    identity: &Arc<NodeSigningIdentity>,
+    relay: &Arc<RelayManager>,
     command: NodeCommand,
 ) -> bool {
     let command_id = command_id(&command).clone();
-    if store.command_processed(&command_id).await.unwrap_or(false) {
+    let durable = !matches!(
+        &command,
+        NodeCommand::ConnectRelay(_) | NodeCommand::DisconnectRelay(_)
+    );
+    if durable && store.command_processed(&command_id).await.unwrap_or(false) {
         return true;
     }
     let result = match command {
@@ -315,12 +313,19 @@ async fn execute_command(
             .await
             .map(|_| ()),
         NodeCommand::Snapshot(command) => driver.execute_snapshot(command).await.map(|_| ()),
+        NodeCommand::ConnectRelay(command) => {
+            relay
+                .connect(command, store.clone(), driver.clone(), identity.clone())
+                .await
+        }
+        NodeCommand::DisconnectRelay(command) => relay.disconnect(command).await,
         NodeCommand::Migration(_) => {
             tracing::warn!("Migration command is not implemented by this Node");
             return false;
         }
     };
     match result {
+        Ok(()) if !durable => true,
         Ok(()) => match store.mark_command_processed(&command_id).await {
             Ok(()) => true,
             Err(error) => {
@@ -335,23 +340,26 @@ async fn execute_command(
     }
 }
 
-fn command_id(command: &NodeCommand) -> &domainry_code_protocol::CommandId {
+fn command_id(command: &NodeCommand) -> &praxis_protocol::CommandId {
     match command {
         NodeCommand::Runtime(RuntimeLifecycleCommand::Create(command)) => &command.command_id,
         NodeCommand::Runtime(RuntimeLifecycleCommand::Start(command)) => &command.command_id,
+        NodeCommand::Runtime(RuntimeLifecycleCommand::Renew(command)) => &command.command_id,
         NodeCommand::Runtime(RuntimeLifecycleCommand::Stop(command)) => &command.command_id,
         NodeCommand::Runtime(RuntimeLifecycleCommand::Delete(command)) => &command.command_id,
         NodeCommand::Runtime(RuntimeLifecycleCommand::Inspect(command)) => &command.command_id,
         NodeCommand::Snapshot(command) => match command {
-            domainry_code_protocol::SnapshotCommand::Create(command) => &command.command_id,
-            domainry_code_protocol::SnapshotCommand::Delete(command) => &command.command_id,
-            domainry_code_protocol::SnapshotCommand::Inspect(command) => &command.command_id,
+            praxis_protocol::SnapshotCommand::Create(command) => &command.command_id,
+            praxis_protocol::SnapshotCommand::Delete(command) => &command.command_id,
+            praxis_protocol::SnapshotCommand::Inspect(command) => &command.command_id,
         },
+        NodeCommand::ConnectRelay(command) => &command.command_id,
+        NodeCommand::DisconnectRelay(command) => &command.command_id,
         NodeCommand::Migration(command) => match command {
-            domainry_code_protocol::MigrationCommand::Prepare(command) => &command.command_id,
-            domainry_code_protocol::MigrationCommand::Restore(command) => &command.command_id,
-            domainry_code_protocol::MigrationCommand::Commit(command) => &command.command_id,
-            domainry_code_protocol::MigrationCommand::Abort(command) => &command.command_id,
+            praxis_protocol::MigrationCommand::Prepare(command) => &command.command_id,
+            praxis_protocol::MigrationCommand::Restore(command) => &command.command_id,
+            praxis_protocol::MigrationCommand::Commit(command) => &command.command_id,
+            praxis_protocol::MigrationCommand::Abort(command) => &command.command_id,
         },
         NodeCommand::RevokeLease(command) => &command.command_id,
     }
