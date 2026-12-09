@@ -60,6 +60,8 @@ struct Args {
     #[arg(long)]
     runtime_admission_trust_bundle_file: Option<PathBuf>,
     #[arg(long)]
+    runtime_development_identity_container: Option<String>,
+    #[arg(long)]
     runtime_development_gateway_container: Option<String>,
     #[arg(long)]
     runtime_development_git_broker_container: Option<String>,
@@ -161,15 +163,20 @@ async fn main() -> Result<()> {
     );
     let runtime_admission_trust_bundle_file = admission_trust_bundle_file(&args)?;
     let control_command_verifier = control_command_verifier(&args)?;
+    let runtime_development_identity_container = args
+        .runtime_development_identity_container
+        .as_deref()
+        .map(validate_development_service_container)
+        .transpose()?;
     let runtime_development_gateway_container = args
         .runtime_development_gateway_container
         .as_deref()
-        .map(validate_development_gateway_container)
+        .map(validate_development_service_container)
         .transpose()?;
     let runtime_development_git_broker_container = args
         .runtime_development_git_broker_container
         .as_deref()
-        .map(validate_development_gateway_container)
+        .map(validate_development_service_container)
         .transpose()?;
     ensure!(
         args.control_url.is_none()
@@ -220,6 +227,7 @@ async fn main() -> Result<()> {
         runtime_volume.clone(),
         runtime_egress,
         runtime_admission_trust_bundle_file,
+        runtime_development_identity_container,
         runtime_development_gateway_container,
         runtime_development_git_broker_container,
     ));
@@ -280,7 +288,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn validate_development_gateway_container(value: &str) -> Result<String> {
+fn validate_development_service_container(value: &str) -> Result<String> {
     let value = value.trim();
     ensure!(
         !value.is_empty()

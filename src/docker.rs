@@ -50,6 +50,7 @@ const EGRESS_NO_PROXY: &str = "127.0.0.1,localhost";
 const EGRESS_BROKER_LABEL: &str = "io.praxis.egress-broker";
 const DEVELOPMENT_GATEWAY_ALIAS: &str = "praxis-model";
 const DEVELOPMENT_GIT_BROKER_ALIAS: &str = "praxis-git-broker";
+const DEVELOPMENT_IDENTITY_ALIAS: &str = "praxis-identity";
 
 pub struct RuntimeEgressConfig {
     broker_image: String,
@@ -612,6 +613,7 @@ pub struct DockerRuntimeDriver {
     runtime_volume: Option<RuntimeVolumeConfig>,
     runtime_egress: RuntimeEgressConfig,
     admission_trust_bundle_file: Option<PathBuf>,
+    development_identity_container: Option<String>,
     development_gateway_container: Option<String>,
     development_git_broker_container: Option<String>,
 }
@@ -628,6 +630,7 @@ impl DockerRuntimeDriver {
         runtime_volume: Option<RuntimeVolumeConfig>,
         runtime_egress: RuntimeEgressConfig,
         admission_trust_bundle_file: Option<PathBuf>,
+        development_identity_container: Option<String>,
         development_gateway_container: Option<String>,
         development_git_broker_container: Option<String>,
     ) -> Self {
@@ -641,6 +644,7 @@ impl DockerRuntimeDriver {
             runtime_volume,
             runtime_egress,
             admission_trust_bundle_file,
+            development_identity_container,
             development_gateway_container,
             development_git_broker_container,
         }
@@ -656,6 +660,12 @@ impl DockerRuntimeDriver {
             .await
             .context("Docker security capabilities are unavailable")?;
         validate_docker_security_options(&security_options)?;
+        if let Some(container) = &self.development_identity_container {
+            ensure!(
+                container_exists(container).await && container_running(container).await,
+                "Development Identity container is unavailable"
+            );
+        }
         if let Some(container) = &self.development_gateway_container {
             ensure!(
                 container_exists(container).await && container_running(container).await,
@@ -1077,6 +1087,27 @@ impl DockerRuntimeDriver {
             ])
             .await?;
         }
+        if let Some(container) = &self.development_identity_container {
+            if !inspected
+                .containers
+                .values()
+                .any(|attached| attached.name == *container)
+            {
+                ensure!(
+                    container_exists(container).await && container_running(container).await,
+                    "Development Identity container is unavailable"
+                );
+                docker(&[
+                    "network",
+                    "connect",
+                    "--alias",
+                    DEVELOPMENT_IDENTITY_ALIAS,
+                    &network_name,
+                    container,
+                ])
+                .await?;
+            }
+        }
         if let Some(container) = &self.development_gateway_container {
             if !inspected
                 .containers
@@ -1139,6 +1170,7 @@ impl DockerRuntimeDriver {
             &stored.runtime.runtime_id.0,
             self.bind_address,
             &stored.container_name,
+            self.development_identity_container.as_deref(),
             self.development_gateway_container.as_deref(),
             self.development_git_broker_container.as_deref(),
         )
@@ -2281,6 +2313,7 @@ fn validate_runtime_network(
     runtime_id: &str,
     host_binding: IpAddr,
     container_name: &str,
+    development_identity_container: Option<&str>,
     development_gateway_container: Option<&str>,
     development_git_broker_container: Option<&str>,
 ) -> Result<()> {
@@ -2326,6 +2359,7 @@ fn validate_runtime_network(
     );
     ensure!(
         (1..=(2
+            + usize::from(development_identity_container.is_some())
             + usize::from(development_gateway_container.is_some())
             + usize::from(development_git_broker_container.is_some())))
             .contains(&inspected.containers.len())
@@ -2336,8 +2370,15 @@ fn validate_runtime_network(
             && inspected.containers.values().all(|container| {
                 container.name == container_name
                     || container.name == EGRESS_BROKER_CONTAINER
+                    || development_identity_container == Some(container.name.as_str())
                     || development_gateway_container == Some(container.name.as_str())
                     || development_git_broker_container == Some(container.name.as_str())
+            })
+            && development_identity_container.is_none_or(|identity| {
+                inspected
+                    .containers
+                    .values()
+                    .any(|container| container.name == identity)
             })
             && development_gateway_container.is_none_or(|gateway| {
                 inspected
@@ -3187,6 +3228,7 @@ mod tests {
                 "praxis-runtime-runtime-test",
                 None,
                 None,
+                None,
             )
         };
         validate(valid).unwrap();
@@ -3207,7 +3249,7 @@ mod tests {
     }
 
     #[test]
-    fn development_gateway_is_the_only_additional_runtime_network_peer() {
+    fn configured_development_services_are_the_only_additional_runtime_network_peers() {
         let valid = r#"{
             "Id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "Name":"praxis-network-runtime-test",
@@ -3232,6 +3274,7 @@ mod tests {
                 "runtime-test",
                 "127.0.0.1".parse().unwrap(),
                 "praxis-runtime-runtime-test",
+                None,
                 Some("praxis-model-development"),
                 None,
             )
@@ -3248,6 +3291,7 @@ mod tests {
                 "runtime-test",
                 "127.0.0.1".parse().unwrap(),
                 "praxis-runtime-runtime-test",
+                None,
                 None,
                 None,
             )
