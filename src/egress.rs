@@ -47,10 +47,18 @@ const RESPONSE_ESTABLISHED: &[u8] =
 pub struct EgressArgs {
     #[arg(long)]
     policy_file: PathBuf,
+    #[arg(long, default_value_t = false)]
+    public_policy_file: bool,
     #[arg(long, default_value = "0.0.0.0:32100")]
     listen: SocketAddr,
     #[arg(long, default_value_t = 1024)]
     max_connections: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PolicyFileAccess {
+    Private,
+    PublicReadOnly,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -274,7 +282,12 @@ pub async fn run(args: EgressArgs) -> Result<()> {
         args.max_connections > 0 && args.max_connections <= 65_536,
         "Egress max connections must be between 1 and 65536"
     );
-    load_policy(&args.policy_file)?;
+    let policy_access = if args.public_policy_file {
+        PolicyFileAccess::PublicReadOnly
+    } else {
+        PolicyFileAccess::Private
+    };
+    load_policy(&args.policy_file, policy_access)?;
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Praxis Runtime Egress Broker to {}", args.listen))?;
@@ -291,11 +304,18 @@ pub async fn run(args: EgressArgs) -> Result<()> {
             }
         };
         let policy_file = args.policy_file.clone();
+        let policy_access = policy_access;
         let runtime_connections = runtime_connections.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(rejection) =
-                serve_connection(&mut stream, peer, &policy_file, &runtime_connections).await
+            if let Err(rejection) = serve_connection(
+                &mut stream,
+                peer,
+                &policy_file,
+                policy_access,
+                &runtime_connections,
+            )
+            .await
             {
                 let _ = stream.write_all(rejection.response).await;
                 tracing::warn!(
@@ -312,11 +332,12 @@ async fn serve_connection(
     inbound: &mut TcpStream,
     peer: SocketAddr,
     policy_file: &Path,
+    policy_access: PolicyFileAccess,
     runtime_connections: &RuntimeConnectionLimits,
 ) -> std::result::Result<(), Rejection> {
     let request = read_connect_request(inbound).await?;
     let now = now_unix_millis();
-    let policies = load_policy(policy_file)
+    let policies = load_policy(policy_file, policy_access)
         .map_err(|_| Rejection::unavailable("egress policy unavailable"))?;
     let authorized = policies.authorize(request, peer.ip(), now)?;
     let _runtime_permit =
@@ -540,9 +561,20 @@ impl PolicySet {
     }
 }
 
-fn load_policy(path: &Path) -> Result<PolicySet> {
-    let raw = secure_file::read_private_string(path, "Runtime egress policy", MAX_POLICY_BYTES)?;
-    parse_policy(&raw)
+fn load_policy(path: &Path, access: PolicyFileAccess) -> Result<PolicySet> {
+    match access {
+        PolicyFileAccess::Private => {
+            let raw =
+                secure_file::read_private_string(path, "Runtime egress policy", MAX_POLICY_BYTES)?;
+            parse_policy(&raw)
+        }
+        PolicyFileAccess::PublicReadOnly => {
+            let raw =
+                secure_file::read_public_bytes(path, "Runtime egress policy", MAX_POLICY_BYTES)?;
+            let raw = std::str::from_utf8(&raw).context("Runtime egress policy must be UTF-8")?;
+            parse_policy(raw)
+        }
+    }
 }
 
 fn parse_policy(raw: &str) -> Result<PolicySet> {
@@ -809,9 +841,9 @@ fn now_unix_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        EgressPolicyStore, PolicySet, RuntimeConnectionLimits, RuntimeEgressGrant, TunnelError,
-        canonical_hostname, consume_byte_budget, copy_direction, denied_destination_ip,
-        parse_connect_request, parse_policy,
+        EgressPolicyStore, PolicyFileAccess, PolicySet, RuntimeConnectionLimits,
+        RuntimeEgressGrant, TunnelError, canonical_hostname, consume_byte_budget, copy_direction,
+        denied_destination_ip, load_policy, parse_connect_request, parse_policy,
     };
     use std::net::IpAddr;
 
@@ -887,6 +919,29 @@ mod tests {
         assert!(!raw.contains("user"));
         assert!(!raw.contains("token"));
         assert!(raw.contains("api.example.com"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn public_policy_mode_accepts_read_only_config_map_file_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "praxis-node-egress-public-policy-{}",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let policy = directory.join("policy.json");
+        std::fs::write(&policy, policy_json("")).unwrap();
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(load_policy(&policy, PolicyFileAccess::PublicReadOnly).is_ok());
+        assert!(load_policy(&policy, PolicyFileAccess::Private).is_err());
+
+        std::fs::set_permissions(&policy, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(load_policy(&policy, PolicyFileAccess::PublicReadOnly).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

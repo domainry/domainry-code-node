@@ -7,6 +7,7 @@ mod egress;
 mod host_power;
 mod identity;
 mod relay;
+mod runtime_gateway;
 mod secure_file;
 mod state;
 
@@ -72,6 +73,7 @@ struct Args {
 #[derive(Debug, Clone, Subcommand)]
 enum Command {
     Egress(egress::EgressArgs),
+    Gateway(runtime_gateway::RuntimeGatewayArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -135,6 +137,9 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     if let Some(Command::Egress(egress)) = args.command.clone() {
         return egress::run(egress).await;
+    }
+    if let Some(Command::Gateway(gateway)) = args.command.clone() {
+        return runtime_gateway::run(gateway).await;
     }
     let placement = args.node_placement()?;
     ensure!(
